@@ -74,6 +74,11 @@ int32_t common_spec_xtree_mu_rows(int32_t n_users) {
         return std::max(4, std::min(cfg.max_rows, env_r));
     }
     const int32_t u = std::max(2, n_users);
+    if (u >= 5 && common_spec_mu_fair_on()) {
+        const int32_t max_m = common_spec_mu_batch_max_m(u);
+        const int32_t r = std::max(4, std::min(8, max_m / u));
+        return std::min(cfg.max_rows, r);
+    }
     const int32_t r = std::max(4, std::min(8, 16 / u));
     return std::min(cfg.max_rows, r);
 }
@@ -2064,4 +2069,487 @@ void common_spec_xtree_trace_round(const common_spec_xtree & xt, const common_sp
         std::fputs(line.c_str(), f);
     }
     std::fflush(f);
+}
+
+//
+// Multi-user N>=5 fairness & cross-stream best-first speculative tree growth
+//
+
+bool common_spec_mu_fair_on() {
+    if (ggml_defaults_legacy()) {
+        return false;
+    }
+    const char * e = std::getenv("LLAMA_SPEC_MU_FAIR");
+    if (e == nullptr || e[0] == '\0') {
+        return true;
+    }
+    if (std::strcmp(e, "0") == 0 || std::strcmp(e, "off") == 0 || std::strcmp(e, "OFF") == 0 ||
+        std::strcmp(e, "false") == 0 || std::strcmp(e, "FALSE") == 0 ||
+        std::strcmp(e, "no") == 0 || std::strcmp(e, "NO") == 0) {
+        return false;
+    }
+    return true;
+}
+
+int32_t common_spec_mu_batch_max_m(int32_t n_spec) {
+    if (n_spec <= 4 || !common_spec_mu_fair_on()) {
+        return 64;
+    }
+    return 40;
+}
+
+float common_spec_mu_grow_tail_lambda(int32_t n_spec) {
+    if (n_spec <= 4) {
+        return COMMON_SPEC_MU_GROW_TAIL_LAMBDA;
+    }
+    if (!common_spec_mu_fair_on()) {
+        return 0.0f;
+    }
+    switch (n_spec) {
+        case 5:  return 0.01f;
+        case 6:  return 0.02f;
+        case 7:  return 0.03f;
+        default: return COMMON_SPEC_MU_GROW_TAIL_LAMBDA;
+    }
+}
+
+int32_t common_spec_mu_suffix_cap(int32_t n_spec, int32_t max_verify_m) {
+    const int32_t m = std::max(1, max_verify_m);
+    if (n_spec <= 4 || !common_spec_mu_fair_on()) {
+        if (m <= 32) {
+            return 10;
+        }
+        if (m <= 48) {
+            return 14;
+        }
+        return 24;
+    }
+    return std::max(1, std::min(m / n_spec + 3, 8));
+}
+
+int32_t common_spec_mu_canonical_pad_m(int32_t used, int32_t max_m) {
+    const int32_t raw_cap = std::min(max_m, 128);
+    const int32_t cap = (raw_cap >= 16) ? ((raw_cap / 8) * 8) : std::max(1, raw_cap);
+    int32_t p = 16;
+    if (used <= 16) {
+        p = 16;
+    } else if (used <= 64) {
+        p = ((used + 7) / 8) * 8;
+    } else {
+        p = ((used + 15) / 16) * 16;
+    }
+    return std::min(p, cap);
+}
+
+int32_t common_spec_mu_choose_k_draft(int32_t n_spec, int32_t df_max_m, int32_t max_verify_m) {
+    if (n_spec <= 0 || n_spec > 16 || df_max_m <= 0) {
+        return 0;
+    }
+    if (n_spec >= 5 && n_spec <= 8 && max_verify_m <= 32 && n_spec * 4 <= df_max_m) {
+        return 4;
+    }
+    if (n_spec >= 5 && n_spec <= 8 && max_verify_m <= 48 && n_spec * 6 <= df_max_m) {
+        return 6;
+    }
+    if (n_spec <= 8 && n_spec * 16 <= df_max_m && (n_spec <= 4 || max_verify_m >= 96)) {
+        return 16;
+    }
+    if (n_spec <= 8 && n_spec * 8 <= df_max_m && (n_spec <= 4 || max_verify_m >= 48)) {
+        return 8;
+    }
+    if (n_spec <= 8 && n_spec * 6 <= df_max_m && max_verify_m >= 24) {
+        return 6;
+    }
+    if (n_spec * 4 <= df_max_m) {
+        return 4;
+    }
+    return 0;
+}
+
+common_spec_xtree_growth_cursor common_spec_xtree_growth_cursor::from_xtree(
+        common_spec_xtree xt,
+        std::vector<float> pre_draw_worths,
+        int32_t max_nodes) {
+    common_spec_xtree_growth_cursor c;
+    const int32_t n = (int32_t) xt.size();
+    c.xt = std::move(xt);
+    if (n <= 0) {
+        c.used = 0;
+        c.max_nodes = 0;
+        return c;
+    }
+    // Count only non-padding prefix columns so XTREE_PAD rows can never steal budget.
+    int32_t real_n = n;
+    for (int32_t i = 0; i < n && (size_t) i < c.xt.kind.size(); ++i) {
+        if (c.xt.kind[i] == XTREE_PAD) {
+            real_n = i;
+            break;
+        }
+    }
+    if (real_n < 1) {
+        real_n = 1;
+    }
+    if ((int32_t) pre_draw_worths.size() != n) {
+        // Depth-based structural fallback (never reads xt.reach).
+        // Because a node's depth in a built XTREE can depend on earlier draws,
+        // finish() unconditionally resets off-chain and extra drawn children so
+        // rejection sampling stays distribution-exact even when row count varies.
+        pre_draw_worths.assign((size_t) n, 0.0f);
+        for (int32_t i = 0; i < real_n; ++i) {
+            if (i == 0) {
+                pre_draw_worths[0] = 1.0f;
+            } else {
+                const int32_t d = ((size_t) i < c.xt.tree.depth.size()) ? c.xt.tree.depth[i] : 1;
+                pre_draw_worths[i] = std::pow(0.85f, (float) d);
+            }
+        }
+    }
+    for (int32_t i = 0; i < n && (size_t) i < c.xt.kind.size(); ++i) {
+        if (c.xt.kind[i] == XTREE_PAD) {
+            pre_draw_worths[i] = -1.0f;
+        }
+    }
+    c.worths = std::move(pre_draw_worths);
+    c.used = 1;
+    c.max_nodes = std::max(1, std::min(max_nodes, real_n));
+    return c;
+}
+
+common_spec_xtree_growth_cursor common_spec_xtree_growth_cursor::from_suffix_linear(
+        llama_token anchor,
+        const std::vector<llama_token> & draft,
+        int32_t max_nodes) {
+    common_spec_xtree_growth_cursor c;
+    const int32_t cap_nodes = std::max(1, std::min(max_nodes, 64));
+    const int32_t cap_draft = std::max(0, std::min(cap_nodes - 1, (int32_t) draft.size()));
+    const int32_t n = 1 + cap_draft;
+
+    c.xt.tree.tok.resize((size_t) n);
+    c.xt.tree.parent.resize((size_t) n);
+    c.xt.tree.depth.resize((size_t) n);
+    c.xt.tree.anc.resize((size_t) n);
+    c.xt.tree.path_k.assign((size_t) n, -1);
+    c.xt.drawn.assign((size_t) n, -1);
+    c.xt.q.resize((size_t) n);
+    c.xt.drawn_cols.resize((size_t) n);
+    c.xt.drawn_q.resize((size_t) n);
+    c.xt.kind.assign((size_t) n, XTREE_SUFFIX);
+    c.xt.reach.assign((size_t) n, 0.0f);
+    c.xt.ahat.assign((size_t) n, 0.0f);
+    c.xt.west.assign((size_t) n, 0.0f);
+    c.xt.crow.assign((size_t) n, -1);
+    c.xt.cids.resize((size_t) n);
+    c.xt.cscore.resize((size_t) n);
+    c.xt.pslot.assign((size_t) n, -1);
+    c.xt.sfx_tok.assign((size_t) n, LLAMA_TOKEN_NULL);
+    c.xt.sfx_len.assign((size_t) n, 0);
+
+    c.worths.resize((size_t) n);
+    c.xt.tree.tok[0]    = anchor;
+    c.xt.tree.parent[0] = -1;
+    c.xt.tree.depth[0]  = 0;
+    c.xt.tree.anc[0]    = 1ULL;
+    c.xt.kind[0]        = XTREE_ANCHOR;
+    c.xt.reach[0]       = 1.0f;
+    c.worths[0]         = 1.0f;
+
+    for (int32_t j = 0; j < cap_draft; ++j) {
+        const int32_t col = j + 1;
+        c.xt.tree.tok[col]    = draft[j];
+        c.xt.tree.parent[col] = col - 1;
+        c.xt.tree.depth[col]  = col;
+        c.xt.tree.anc[col]    = c.xt.tree.anc[col - 1] | (col < 64 ? (1ULL << col) : 0ULL);
+        c.worths[col]         = 0.92f * std::pow(0.98f, (float) j);
+        c.xt.reach[col]       = c.worths[col];
+        c.xt.chain.push_back(draft[j]);
+    }
+    c.xt.n_rows_opened = n;
+    c.used = 1;
+    c.max_nodes = n;
+    return c;
+}
+
+bool common_spec_xtree_growth_cursor::peek_marginal(float & out_worth) const {
+    if (used < max_nodes && used < (int32_t) xt.size() && used < (int32_t) worths.size()) {
+        if ((size_t) used < xt.kind.size() && xt.kind[used] == XTREE_PAD) {
+            return false;
+        }
+        out_worth = worths[used];
+        return true;
+    }
+    return false;
+}
+
+bool common_spec_xtree_growth_cursor::take_next() {
+    float dummy = 0.0f;
+    if (!peek_marginal(dummy)) {
+        return false;
+    }
+    used += 1;
+    return true;
+}
+
+common_spec_xtree common_spec_xtree_growth_cursor::finish() {
+    const int32_t old_n = (int32_t) xt.size();
+    const int32_t n = std::max(0, std::min(used, old_n));
+    auto trunc = [n](auto & vec) {
+        if ((int32_t) vec.size() > n) {
+            vec.resize((size_t) n);
+        }
+    };
+    trunc(xt.tree.tok);
+    trunc(xt.tree.parent);
+    trunc(xt.tree.depth);
+    trunc(xt.tree.anc);
+    trunc(xt.tree.path_k);
+    trunc(xt.drawn);
+    trunc(xt.q);
+    trunc(xt.drawn_cols);
+    trunc(xt.drawn_q);
+    trunc(xt.kind);
+    trunc(xt.reach);
+    trunc(xt.ahat);
+    trunc(xt.west);
+    trunc(xt.crow);
+    trunc(xt.cids);
+    trunc(xt.cscore);
+    trunc(xt.pslot);
+    trunc(xt.sfx_tok);
+    trunc(xt.sfx_len);
+
+    const size_t max_chain = (n > 1) ? (size_t) (n - 1) : 0u;
+    if (xt.chain.size() > max_chain) {
+        xt.chain.resize(max_chain);
+    }
+    if (xt.chain_q.size() > max_chain) {
+        xt.chain_q.resize(max_chain);
+    }
+
+    // Unconditionally keep ONLY fixed-position chain-edge primary drawn children
+    // (dropping ALL extra drawn children m >= 1 and resetting ALL off-chain drawn
+    // children). Even when row count varies across draws via depth-based fallback
+    // worths, this guarantees exact rejection sampling (max TV = machine epsilon).
+    for (int32_t i = 0; i < n; ++i) {
+        const bool has_dc = ((size_t) i < xt.drawn_cols.size() && !xt.drawn_cols[i].empty());
+        if (has_dc) {
+            const bool is_chain_edge = (i < (int32_t) xt.chain.size()) && (xt.drawn_cols[i][0] == i + 1);
+            const size_t max_keep = (is_chain_edge && (i + 1) < n) ? 1u : 0u;
+            size_t keep = 0;
+            while (keep < max_keep && keep < xt.drawn_cols[i].size() &&
+                   xt.drawn_cols[i][keep] >= 0 && xt.drawn_cols[i][keep] < n) {
+                ++keep;
+            }
+            if (keep == 0) {
+                if ((size_t) i < xt.drawn.size()) { xt.drawn[i] = -1; }
+                if ((size_t) i < xt.q.size())     { xt.q[i].clear(); }
+                if ((size_t) i < xt.ahat.size())  { xt.ahat[i] = 0.0f; }
+                xt.drawn_cols[i].clear();
+                if ((size_t) i < xt.drawn_q.size()) { xt.drawn_q[i].clear(); }
+            } else {
+                xt.drawn_cols[i].resize(keep);
+                if ((size_t) i < xt.drawn_q.size() && xt.drawn_q[i].size() > keep) {
+                    xt.drawn_q[i].resize(keep);
+                }
+                if ((size_t) i < xt.drawn.size()) {
+                    xt.drawn[i] = xt.drawn_cols[i][0];
+                }
+                if ((size_t) i < xt.q.size() && (size_t) i < xt.drawn_q.size() && !xt.drawn_q[i].empty()) {
+                    xt.q[i] = xt.drawn_q[i][0];
+                }
+            }
+        } else if ((size_t) i < xt.drawn.size() && xt.drawn[i] >= 0) {
+            const bool is_chain_edge = (i < (int32_t) xt.chain.size()) && (xt.drawn[i] == i + 1);
+            if (xt.drawn[i] >= n || !is_chain_edge) {
+                xt.drawn[i] = -1;
+                if ((size_t) i < xt.q.size())    { xt.q[i].clear(); }
+                if ((size_t) i < xt.ahat.size()) { xt.ahat[i] = 0.0f; }
+            }
+        }
+    }
+
+    xt.n_rows_opened = n;
+    int32_t pads = 0;
+    float exp_tok = 0.0f;
+    for (int32_t i = 0; i < n; ++i) {
+        if ((size_t) i < xt.kind.size() && xt.kind[i] == XTREE_PAD) {
+            ++pads;
+        }
+        if ((size_t) i < xt.reach.size()) {
+            exp_tok += xt.reach[i];
+        }
+    }
+    xt.n_pad = pads;
+    xt.exp_tokens = exp_tok;
+    return std::move(xt);
+}
+
+static bool mu_best_marginal(
+        const std::vector<common_spec_xtree_growth_cursor> & cursors,
+        int32_t max_used_filter,
+        int32_t & out_idx,
+        float & out_w) {
+    bool found = false;
+    int32_t best_i = -1;
+    float best_w = -INFINITY;
+    for (size_t i = 0; i < cursors.size(); ++i) {
+        if (max_used_filter >= 0 && cursors[i].used_count() >= max_used_filter) {
+            continue;
+        }
+        float w = 0.0f;
+        if (cursors[i].peek_marginal(w) && w > best_w) {
+            best_w = w;
+            best_i = (int32_t) i;
+            found = true;
+        }
+    }
+    if (found) {
+        out_idx = best_i;
+        out_w = best_w;
+    }
+    return found;
+}
+
+std::vector<int32_t> common_spec_mu_allocate_budgets(
+        const std::vector<std::vector<float>> & pre_draw_worths,
+        const std::vector<int32_t> & caps,
+        int32_t spec_budget,
+        float tail_lambda) {
+    const int32_t n_spec = (int32_t) pre_draw_worths.size();
+    std::vector<int32_t> used((size_t) n_spec, 1);
+    if (n_spec <= 0 || spec_budget <= 0) {
+        return std::vector<int32_t>((size_t) std::max(0, n_spec), 0);
+    }
+    std::vector<int32_t> eff_cap((size_t) n_spec, 1);
+    int32_t total_used = 0;
+    for (int32_t i = 0; i < n_spec; ++i) {
+        const int32_t c_in = ((size_t) i < caps.size()) ? caps[i] : (int32_t) pre_draw_worths[i].size();
+        eff_cap[i] = std::max(1, std::min(c_in, (int32_t) pre_draw_worths[i].size()));
+        total_used += used[i];
+    }
+    if (total_used >= spec_budget) {
+        return used;
+    }
+    const bool use_fair = (n_spec >= 5) && common_spec_mu_fair_on();
+    const int32_t fair_share = use_fair ? (spec_budget / n_spec) : 0;
+    const int32_t soft_floor_start = n_spec * 4;
+
+    // Phase 1: hard fair floor; lift every stream to min(fair_share, cap) first.
+    if (use_fair) {
+        while (total_used < spec_budget) {
+            int32_t pick_i = -1;
+            float best_w = -INFINITY;
+            for (int32_t i = 0; i < n_spec; ++i) {
+                if (used[i] < fair_share && used[i] < eff_cap[i]) {
+                    const float w = pre_draw_worths[i][used[i]];
+                    if (w > best_w) {
+                        best_w = w;
+                        pick_i = i;
+                    }
+                }
+            }
+            if (pick_i < 0) {
+                break;
+            }
+            used[pick_i] += 1;
+            total_used += 1;
+        }
+    }
+
+    // Phase 2: greedy surplus allocation up to each stream's cap, pruned by tail_lambda.
+    while (total_used < spec_budget) {
+        int32_t pick_i = -1;
+        float best_w = -INFINITY;
+        for (int32_t i = 0; i < n_spec; ++i) {
+            if (used[i] < eff_cap[i]) {
+                const float w = pre_draw_worths[i][used[i]];
+                if (w > best_w) {
+                    best_w = w;
+                    pick_i = i;
+                }
+            }
+        }
+        if (pick_i < 0) {
+            break;
+        }
+        if (total_used >= soft_floor_start && best_w < tail_lambda) {
+            break;
+        }
+        used[pick_i] += 1;
+        total_used += 1;
+    }
+    return used;
+}
+
+int32_t common_spec_mu_grow_together(
+        std::vector<common_spec_xtree_growth_cursor> & cursors,
+        int32_t spec_budget,
+        float tail_lambda) {
+    int32_t total_used = 0;
+    for (const auto & c : cursors) {
+        total_used += c.used_count();
+    }
+    const int32_t n_spec = (int32_t) cursors.size();
+    if (n_spec <= 0 || total_used >= spec_budget) {
+        return total_used;
+    }
+    const int32_t soft_floor_start = n_spec * 4;
+    const bool use_fair = (n_spec >= 5) && common_spec_mu_fair_on();
+    const int32_t fair_share = use_fair ? (spec_budget / n_spec) : 0;
+
+    // Phase 1: hard fair floor; bring every stream to min(fair_share, cap) before
+    // any stream can consume surplus slots (prevents cold-stream starvation to 1 row).
+    if (use_fair) {
+        while (total_used < spec_budget) {
+            int32_t pick_i = -1;
+            float best_w = 0.0f;
+            if (!mu_best_marginal(cursors, fair_share, pick_i, best_w)) {
+                break;
+            }
+            if (cursors[(size_t) pick_i].take_next()) {
+                total_used += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    // Phase 2: greedy surplus allocation up to each cursor's cap, honoring tail_lambda.
+    while (total_used < spec_budget) {
+        int32_t pick_i = -1;
+        float best_w = 0.0f;
+        if (!mu_best_marginal(cursors, -1, pick_i, best_w)) {
+            break;
+        }
+        if (total_used >= soft_floor_start && best_w < tail_lambda) {
+            break;
+        }
+        if (cursors[(size_t) pick_i].take_next()) {
+            total_used += 1;
+        } else {
+            break;
+        }
+    }
+    return total_used;
+}
+
+int32_t common_spec_mu_fill_bucket_free_slots(
+        std::vector<common_spec_xtree_growth_cursor> & cursors,
+        int32_t spec_budget,
+        int32_t n_plain,
+        int32_t total_used) {
+    const int32_t padded = common_spec_mu_canonical_pad_m(total_used + n_plain, spec_budget + n_plain);
+    const int32_t target_spec = std::max(0, padded - n_plain);
+    while (total_used < target_spec) {
+        int32_t pick_i = -1;
+        float best_w = 0.0f;
+        if (!mu_best_marginal(cursors, -1, pick_i, best_w)) {
+            break;
+        }
+        if (cursors[(size_t) pick_i].take_next()) {
+            total_used += 1;
+        } else {
+            break;
+        }
+    }
+    return total_used;
 }

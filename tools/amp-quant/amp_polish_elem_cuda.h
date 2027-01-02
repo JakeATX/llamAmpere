@@ -7,6 +7,8 @@
 // fall back seamlessly to CPU. The elementwise backward kernels also do so without AMP_POLISH_ELEM_CUDA=1
 // (opt-in); the GPU tape is opt-in too (AMP_POLISH_GPU_TAPE=1).
 
+#include "ggml.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -268,6 +270,7 @@ inline bool amp_polish_cpu_glu_bwd(
 // =========================================================================
 struct AmpGpuActSlabPool;
 struct AmpGpuGradPool;
+struct AmpPinnedSpillPool;
 
 struct AmpGpuNormRowStats {
     double  peak    = 0.0;
@@ -277,9 +280,25 @@ struct AmpGpuNormRowStats {
     bool    valid   = true;
 };
 
+// Returns native byte width for scalar capture types (F32/I32=4, F16/BF16=2, I64=8), or 0.
+inline int amp_polish_native_elem_bytes(int ggml_type_id) {
+    switch (ggml_type_id) {
+        case GGML_TYPE_F32:
+        case GGML_TYPE_I32:  return 4;
+        case GGML_TYPE_F16:
+        case GGML_TYPE_BF16: return 2;
+        case GGML_TYPE_I64:  return 8;
+        default:             return 0;
+    }
+}
+
 #ifdef GGML_USE_CUDA
 bool amp_polish_cuda_elem_enabled();
 bool amp_polish_gpu_tape_enabled();
+bool amp_polish_gpu_sync_timers_enabled();
+// Shared tape CUDA stream & cuBLAS handle (CUBLAS_POINTER_MODE_HOST, strict FP32 math), returned as void*.
+void * amp_polish_gpu_stream_ptr();
+void * amp_polish_gpu_cublas_ptr();
 // Copies `n_bytes` from device pointer `dev_src` to host `host_dst` via a reusable pinned host
 // staging buffer + dedicated copy stream (eliminates per-call pageable driver bounce buffer).
 bool amp_polish_cuda_pinned_d2h(const void * dev_src, void * host_dst, size_t n_bytes);
@@ -304,8 +323,17 @@ void                amp_gpu_act_pool_destroy(AmpGpuActSlabPool * pool);
 void                amp_gpu_act_pool_reset(AmpGpuActSlabPool * pool);
 void                amp_gpu_act_pool_set_budget(AmpGpuActSlabPool * pool, size_t max_budget_bytes);
 float *             amp_gpu_act_pool_alloc(AmpGpuActSlabPool * pool, size_t n_floats);
+void *              amp_gpu_act_pool_alloc_bytes(AmpGpuActSlabPool * pool, size_t n_bytes);
 size_t              amp_gpu_act_pool_allocated_bytes(const AmpGpuActSlabPool * pool);
 size_t              amp_gpu_act_pool_used_bytes(const AmpGpuActSlabPool * pool);
+
+// ---------- Pinned Host Spill Ring (native-dtype overflow backing when VRAM arena fills) ----------
+AmpPinnedSpillPool * amp_pinned_spill_create(size_t max_budget_bytes = 0);
+void                 amp_pinned_spill_destroy(AmpPinnedSpillPool * pool);
+void                 amp_pinned_spill_reset(AmpPinnedSpillPool * pool);
+void *               amp_pinned_spill_alloc(AmpPinnedSpillPool * pool, size_t n_bytes);
+size_t               amp_pinned_spill_allocated_bytes(const AmpPinnedSpillPool * pool);
+size_t               amp_pinned_spill_used_bytes(const AmpPinnedSpillPool * pool);
 
 // ---------- Gradient Buffer Pool (power-of-2 free list, reused across nodes & sequences) ----------
 AmpGpuGradPool * amp_gpu_grad_pool_create(size_t max_budget_bytes = 0);
@@ -314,6 +342,8 @@ void             amp_gpu_grad_pool_set_budget(AmpGpuGradPool * pool, size_t max_
 float *          amp_gpu_grad_pool_acquire(AmpGpuGradPool * pool, size_t n_floats);
 float *          amp_gpu_grad_pool_acquire_zeroed(AmpGpuGradPool * pool, size_t n_floats);
 void             amp_gpu_grad_pool_release(AmpGpuGradPool * pool, float * ptr, size_t n_floats);
+void *           amp_gpu_grad_pool_acquire_bytes(AmpGpuGradPool * pool, size_t n_bytes);
+void             amp_gpu_grad_pool_release_bytes(AmpGpuGradPool * pool, void * ptr, size_t n_bytes);
 void             amp_gpu_grad_pool_clear(AmpGpuGradPool * pool);
 size_t           amp_gpu_grad_pool_retained_bytes(const AmpGpuGradPool * pool);
 
@@ -321,10 +351,23 @@ size_t           amp_gpu_grad_pool_retained_bytes(const AmpGpuGradPool * pool);
 // Captures a contiguous device tensor (F32=0, F16=1, BF16=30 in ggml_type) into F32 device memory `d_dst`.
 // Synchronizes on the copy stream before returning so ggml_backend_sched can safely reuse `dev_src`.
 bool amp_polish_gpu_capture_to_f32(const void * dev_src, int ggml_type_id, int64_t nel, float * d_dst);
+// Captures a contiguous device tensor in its native dtype (F32/F16/BF16/I32/I64) without widening.
+// Synchronizes the D2D copy so ggml_backend_sched (cudaStreamNonBlocking) cannot overwrite `dev_src`.
+bool amp_polish_gpu_capture_native(const void * dev_src, int ggml_type_id, int64_t nel, void * d_dst, size_t * bytes_out = nullptr);
+// Copies a contiguous device tensor in its native dtype into a pinned host spill slot.
+bool amp_polish_gpu_spill_d2h_native(const void * dev_src, int ggml_type_id, int64_t nel, void * h_pinned_dst, size_t * bytes_out = nullptr);
+// Widens native-dtype device tensor (F32/F16/BF16) to F32 asynchronously on the tape stream (NO sync).
+bool amp_polish_gpu_widen_to_f32_async(const void * d_src_native, int ggml_type_id, int64_t nel, float * d_dst_f32);
+// Uploads native-dtype host pinned buffer (F32/F16/BF16) to GPU and widens to F32 asynchronously (d_tmp_native optional for F16/BF16).
+bool amp_polish_gpu_upload_native_to_f32(const void * h_src_native, int ggml_type_id, int64_t nel, float * d_dst_f32, void * d_tmp_native = nullptr);
 bool amp_polish_gpu_copy_d2d(const float * d_src, float * d_dst, int64_t nel);
+bool amp_polish_gpu_copy_d2d_bytes(const void * d_src, void * d_dst, size_t n_bytes);
 bool amp_polish_gpu_copy_d2h(const float * d_src, float * h_dst, int64_t nel);
+bool amp_polish_gpu_copy_d2h_bytes(const void * d_src, void * h_dst, size_t n_bytes);
 bool amp_polish_gpu_copy_h2d(const float * h_src, float * d_dst, int64_t nel);
+bool amp_polish_gpu_copy_h2d_bytes(const void * h_src, void * d_dst, size_t n_bytes);
 bool amp_polish_gpu_zero(float * d_dst, int64_t nel);
+bool amp_polish_gpu_zero_bytes(void * d_dst, size_t n_bytes);
 bool amp_polish_gpu_sync();
 
 // ---------- Zero-Copy Device-Pointer-Native Backward Kernels (all run on ONE stream, NO H2D/D2H/sync) ----------
@@ -437,6 +480,9 @@ bool amp_polish_gpu_moe_scatter_add(
 #else
 inline bool amp_polish_cuda_elem_enabled() { return false; }
 inline bool amp_polish_gpu_tape_enabled() { return false; }
+inline bool amp_polish_gpu_sync_timers_enabled() { return false; }
+inline void * amp_polish_gpu_stream_ptr() { return nullptr; }
+inline void * amp_polish_gpu_cublas_ptr() { return nullptr; }
 inline bool amp_polish_cuda_pinned_d2h(const void *, void *, size_t) { return false; }
 inline bool amp_polish_cuda_sqr_bwd(const float *, const float *, int64_t, float *) { return false; }
 inline bool amp_polish_cuda_relu2_bwd(const float *, const float *, int64_t, float *) { return false; }
@@ -451,21 +497,38 @@ inline void amp_gpu_act_pool_destroy(AmpGpuActSlabPool *) {}
 inline void amp_gpu_act_pool_reset(AmpGpuActSlabPool *) {}
 inline void amp_gpu_act_pool_set_budget(AmpGpuActSlabPool *, size_t) {}
 inline float * amp_gpu_act_pool_alloc(AmpGpuActSlabPool *, size_t) { return nullptr; }
+inline void * amp_gpu_act_pool_alloc_bytes(AmpGpuActSlabPool *, size_t) { return nullptr; }
 inline size_t amp_gpu_act_pool_allocated_bytes(const AmpGpuActSlabPool *) { return 0; }
 inline size_t amp_gpu_act_pool_used_bytes(const AmpGpuActSlabPool *) { return 0; }
+inline AmpPinnedSpillPool * amp_pinned_spill_create(size_t = 0) { return nullptr; }
+inline void amp_pinned_spill_destroy(AmpPinnedSpillPool *) {}
+inline void amp_pinned_spill_reset(AmpPinnedSpillPool *) {}
+inline void * amp_pinned_spill_alloc(AmpPinnedSpillPool *, size_t) { return nullptr; }
+inline size_t amp_pinned_spill_allocated_bytes(const AmpPinnedSpillPool *) { return 0; }
+inline size_t amp_pinned_spill_used_bytes(const AmpPinnedSpillPool *) { return 0; }
 inline AmpGpuGradPool * amp_gpu_grad_pool_create(size_t = 0) { return nullptr; }
 inline void amp_gpu_grad_pool_destroy(AmpGpuGradPool *) {}
 inline void amp_gpu_grad_pool_set_budget(AmpGpuGradPool *, size_t) {}
 inline float * amp_gpu_grad_pool_acquire(AmpGpuGradPool *, size_t) { return nullptr; }
 inline float * amp_gpu_grad_pool_acquire_zeroed(AmpGpuGradPool *, size_t) { return nullptr; }
 inline void amp_gpu_grad_pool_release(AmpGpuGradPool *, float *, size_t) {}
+inline void * amp_gpu_grad_pool_acquire_bytes(AmpGpuGradPool *, size_t) { return nullptr; }
+inline void amp_gpu_grad_pool_release_bytes(AmpGpuGradPool *, void *, size_t) {}
 inline void amp_gpu_grad_pool_clear(AmpGpuGradPool *) {}
 inline size_t amp_gpu_grad_pool_retained_bytes(const AmpGpuGradPool *) { return 0; }
 inline bool amp_polish_gpu_capture_to_f32(const void *, int, int64_t, float *) { return false; }
+inline bool amp_polish_gpu_capture_native(const void *, int, int64_t, void *, size_t * = nullptr) { return false; }
+inline bool amp_polish_gpu_spill_d2h_native(const void *, int, int64_t, void *, size_t * = nullptr) { return false; }
+inline bool amp_polish_gpu_widen_to_f32_async(const void *, int, int64_t, float *) { return false; }
+inline bool amp_polish_gpu_upload_native_to_f32(const void *, int, int64_t, float *, void * = nullptr) { return false; }
 inline bool amp_polish_gpu_copy_d2d(const float *, float *, int64_t) { return false; }
+inline bool amp_polish_gpu_copy_d2d_bytes(const void *, void *, size_t) { return false; }
 inline bool amp_polish_gpu_copy_d2h(const float *, float *, int64_t) { return false; }
+inline bool amp_polish_gpu_copy_d2h_bytes(const void *, void *, size_t) { return false; }
 inline bool amp_polish_gpu_copy_h2d(const float *, float *, int64_t) { return false; }
+inline bool amp_polish_gpu_copy_h2d_bytes(const void *, void *, size_t) { return false; }
 inline bool amp_polish_gpu_zero(float *, int64_t) { return false; }
+inline bool amp_polish_gpu_zero_bytes(void *, size_t) { return false; }
 inline bool amp_polish_gpu_sync() { return false; }
 inline bool amp_polish_gpu_scale_copy(float *, const float *, float, int64_t) { return false; }
 inline bool amp_polish_gpu_add_scale_acc(float *, const float *, float, int64_t) { return false; }

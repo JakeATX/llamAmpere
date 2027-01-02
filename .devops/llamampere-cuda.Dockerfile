@@ -9,7 +9,7 @@
 #     -v /path/to/models:/models -v llamampere-cache:/cache \
 #     llamampere:server-cuda12 --preset 24dense -m /models/<model>.gguf
 #
-# The build matches the Linux release package: CUDA 12.4, g++-13 on Ubuntu 22.04, shared libraries with
+# The build matches the Linux release package: CUDA 12.8, g++-13 on Ubuntu 22.04, shared libraries with
 # RUNPATH $ORIGIN, x86-64 AVX2/FMA/F16C CPU paths (no -march=native), no NCCL.
 #
 # CPU_BASELINE (default avx2) selects the ggml-cpu instruction baseline:
@@ -17,12 +17,12 @@
 #   ivybridge  SSE4.2+AVX+F16C (ggml's "ivybridge" variant); e.g. Xeon E5-2600 v2.
 
 ARG UBUNTU_VERSION=22.04
-ARG CUDA_VERSION=12.4.1
+ARG CUDA_VERSION=12.8.1
 
 FROM docker.io/nvidia/cuda:${CUDA_VERSION}-devel-ubuntu${UBUNTU_VERSION} AS build
 
-# 86 = RTX 30-series / A-series workstation cards; add 80 for A100 ("80;86").
-ARG CUDA_ARCH=86
+# 86 = RTX 30-series / A-series, 90-real = Hopper, 120a-real = Blackwell (auto-omitted if built with CUDA < 12.8).
+ARG CUDA_ARCH="86;90-real;120a-real"
 # CPU baseline (see header comment).
 ARG CPU_BASELINE=avx2
 # Parallel compile jobs; the CUDA kernels need about 2 GB of RAM per job.

@@ -493,6 +493,9 @@ extern "C" {
     // Set a callback to be called when the compute buffers of a graph are being reallocated
     GGML_API void                 ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_backend_sched_realloc_callback callback, void * user_data);
 
+    // Preserve GGML_TENSOR_FLAG_OUTPUT on single-copy cross-split scheduler copies (opt-in; off for normal inference).
+    GGML_API void                 ggml_backend_sched_set_preserve_output_copies(ggml_backend_sched_t sched, bool preserve);
+
     //
     // Meta backend
     //

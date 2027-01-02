@@ -4707,8 +4707,12 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                         return moe_cache->layer_for_experts(rw, il) >= 0;
                     };
                     if (moe_bucket.on()) {
-                        return bound(moe_bucket.down[0], moe_bucket.gate_up[0], moe_bucket.gate[0]) ||
-                               bound(moe_bucket.down[1], moe_bucket.gate_up[1], moe_bucket.gate[1]);
+                        for (int b = 0; b < moe_bucket.active_count(); ++b) {
+                            if (bound(moe_bucket.down[b], moe_bucket.gate_up[b], moe_bucket.gate[b])) {
+                                return true;
+                            }
+                        }
+                        return false;
                     }
                     return bound(down_exps, gate_up_exps, gate_exps);
                 }(),

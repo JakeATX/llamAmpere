@@ -10,6 +10,23 @@
 #include "amp_tmask.h"
 #include "kld-topk.h"
 
+#ifdef AMP_HAVE_TAPE_LIVE
+#include "amp_tape_liveness.h"
+#endif
+#ifdef GGML_USE_CUDA
+#include <cuda_runtime.h>
+#include <cublas_v2.h>
+#ifdef AMP_HAVE_TAPE_OPS
+#include "amp_tape_ops.h"
+#endif
+#ifdef AMP_HAVE_TAPE_HC
+#include "amp_tape_hc.h"
+#endif
+#ifdef AMP_HAVE_TAPE_MISC
+#include "amp_tape_misc.h"
+#endif
+#endif
+
 #include "ai4_v3_encode.h"
 #include "common.h"
 #include "ggml-ai4-decode.h"
@@ -1142,6 +1159,13 @@ static const ggml_tensor * unwrap_weight_tensor(const ggml_tensor * t) {
     return t;
 }
 
+static bool is_whole_row_scale_format(ggml_type wt) {
+    // Per-segment scale formats (AIT25V has n_sp = n_seg > 1 per row) remain on the legacy path.
+    return wt != GGML_TYPE_AIT25V;
+}
+
+static constexpr int kMaxTapeSrc = GGML_MAX_SRC;
+
 struct TapeNode {
     const ggml_tensor * ptr        = nullptr;
     ggml_op             op         = GGML_OP_NONE;
@@ -1149,14 +1173,23 @@ struct TapeNode {
     int64_t             ne[4]      = { 1, 1, 1, 1 };
     size_t              nb[4]      = { 0, 0, 0, 0 };
     ggml_type           type       = GGML_TYPE_F32;
-    const ggml_tensor * src[10]    = {};
+    const ggml_tensor * src[kMaxTapeSrc] = {};
     const ggml_tensor * view_src   = nullptr;
     size_t              view_offs  = 0;
     std::string         name;
-    bool                has_val    = false;
-    bool                has_gpu_val = false;
-    float *             gpu_val    = nullptr; // owned by Impl::gpu_act_pool (reset per sequence)
-    int64_t             gpu_nel    = 0;
+    bool                has_val           = false;
+    bool                has_gpu_val       = false;
+    bool                has_spill_val     = false;
+    bool                aux_gpu_mask_ok   = false;
+    bool                aux_gpu_mask_fail_after_write = false;
+    void *              gpu_native_ptr    = nullptr; // owned by Impl::gpu_act_pool (reset per sequence)
+    ggml_type           gpu_native_type   = GGML_TYPE_F32;
+    void *              spill_native_ptr  = nullptr; // owned by Impl::pinned_spill_pool (reset per sequence)
+    ggml_type           spill_native_type = GGML_TYPE_F32;
+    float *             gpu_val           = nullptr; // alias to gpu_native_ptr when gpu_native_type == F32
+    int64_t             gpu_nel           = 0;
+    float *             aux_gpu_mask      = nullptr; // GPU-unpacked 1-bit attention mask [rows * kv]
+    int64_t             aux_gpu_mask_nel  = 0;
     std::vector<float>  val_f32;
     std::vector<int32_t> val_i32;
     std::vector<int64_t> val_i64;
@@ -1365,8 +1398,49 @@ struct AmpReverseTape::Impl {
     bool                            m5_ops              = [] { const char * e = std::getenv("AMP_YAQA_M5_OPS"); return e && e[0] == '1'; }();
     double                          cb_d2h_ms           = 0.0;
     int32_t                         cap_nodes_taken     = 0;
+    int8_t                          model_has_post_chain = -1; // -1 unknown, 0 no, 1 yes
     const CaptureProfile *          active_cap_prof     = nullptr;
     std::unordered_map<int64_t, CaptureProfile> cap_profiles;
+#ifdef AMP_HAVE_TAPE_LIVE
+    struct LivePlanEntry {
+        std::vector<ggml_op>            ops;
+        std::vector<int64_t>            nels;
+        uint32_t                        active_hooks = 0u;
+        amp_tape_live::GraphCapturePlan plan;
+    };
+    std::unordered_map<int64_t, LivePlanEntry> live_plans;
+    const LivePlanEntry *           active_live_plan    = nullptr;
+    amp_tape_live::LivenessTracker  live_tracker;
+    bool                            live_miss_retry     = false;
+    bool                            live_miss_hard_fail = false;
+    uint32_t                        cur_active_hooks    = 0u;
+#endif
+    // S12: copy-free tape state (pre-allocation GGML_TENSOR_FLAG_OUTPUT flagging).
+    bool                            copy_free_opt_in    = true; // further gated by AMP_POLISH_COPY_FREE_TAPE!=0 & gpu_tape_active()
+    bool                            cf_attached         = false;
+    bool                            cf_eval_cleared     = false;
+    bool                            cf_active_for_next  = false;
+    bool                            cf_last_safe        = false;
+    bool                            cf_last_gf_flagged  = false;
+    bool                            cf_used_this_seq    = false;
+    int32_t                         n_seqs_cur          = 1;
+    int                             tape_cuda_dev       = -1;
+    int64_t                         eff_max_mask_elems() const {
+        if (std::getenv("AMP_YAQA_MAX_MASK_ELEMS")) return max_mask_elems;
+        return std::min<int64_t>(67108864LL, max_mask_elems * std::max<int64_t>(1, (int64_t) n_seqs_cur));
+    }
+    int32_t                         cf_nodes_flagged    = 0;
+    uint64_t                        cf_flagged_bytes    = 0;
+    int64_t                         cf_last_cap_key     = -1;
+    int64_t                         cf_pending_cap_key  = -1;
+    uint32_t                        cf_pending_hooks    = 0u;
+    llama_context *                 cf_lctx             = nullptr;
+    struct ggml_cgraph *            cf_last_gf_ptr      = nullptr;
+    std::vector<ggml_tensor *>      cf_last_gf_nodes;
+    std::vector<std::array<const ggml_tensor *, kMaxTapeSrc>> cf_last_gf_orig_src;
+    std::vector<const ggml_tensor *> cf_last_gf_orig_view_src;
+    std::unordered_set<int64_t>     cf_disabled_keys;
+    bool                            any_hook_fired_this_seq = false;
     std::vector<uint8_t>            used_mask;
     AmpReverseTape::AmpRowMulFn           row_mul_fn;
     AmpReverseTape::AmpBuildCudaTargetsFn cuda_targets_fn;
@@ -1379,28 +1453,69 @@ struct AmpReverseTape::Impl {
     int                                             sched_copies_bridged = 0;
     std::unordered_map<const ggml_tensor *, std::vector<float>> small_weight_cache;
     std::unordered_map<const ggml_tensor *, std::pair<float *, int64_t>> small_weight_gpu_cache;
+    std::unordered_map<const ggml_tensor *, std::pair<float *, int64_t>> sweep_widen_cache;
     AmpGpuActSlabPool *             gpu_act_pool        = nullptr;
     AmpGpuGradPool *                gpu_grad_pool       = nullptr;
+    AmpPinnedSpillPool *            pinned_spill_pool   = nullptr;
     std::mutex                      mu;
 
     // Timing/telemetry accumulated across sweep calls within a sequence run
-    double ms_mulmat_deq  = 0.0;
-    double ms_mulmat_gemm = 0.0;
-    double ms_hooks       = 0.0;
-    double ms_flash       = 0.0;
-    int gpu_wcache_hits   = 0;
-    int gpu_direct_hits   = 0;
-    int gpu_flash_hits    = 0;
+    double ms_mulmat_deq      = 0.0;
+    double ms_mulmat_gemm     = 0.0;
+    double ms_hooks           = 0.0;
+    double ms_flash           = 0.0;
+    double ms_bwd_mm_ctrl     = 0.0;
+    double ms_bwd_norm        = 0.0;
+    double ms_bwd_ewise       = 0.0;
+    double ms_bwd_shape       = 0.0;
+    double ms_bwd_rope        = 0.0;
+    double ms_bwd_ssm         = 0.0;
+    double ms_bwd_gdn         = 0.0;
+    double ms_bwd_ssm_conv    = 0.0;
+    double ms_bwd_hc          = 0.0;
+    double ms_bwd_set_rows_cpy = 0.0;
+    double ms_bwd_d2h         = 0.0;
+    double ms_bwd_h2d         = 0.0;
+    double ms_bwd_alloc       = 0.0;
+    double ms_bwd_sync        = 0.0;
+    double ms_bwd_other       = 0.0;
+    uint64_t cnt_gdn          = 0;
+    uint64_t cnt_ssm_conv     = 0;
+    uint64_t cnt_hc           = 0;
+    uint64_t cnt_set_rows_cpy = 0;
+    uint64_t cnt_d2h          = 0;
+    uint64_t cnt_h2d          = 0;
+    uint64_t cnt_alloc        = 0;
+    uint64_t cnt_other        = 0;
+    uint64_t bytes_d2h        = 0;
+    uint64_t bytes_h2d        = 0;
+    uint64_t bytes_alloc      = 0;
+    uint64_t bytes_cap_vram   = 0;
+    uint64_t bytes_cap_spill  = 0;
+    bool   prof_this_seq      = false;
+    bool   sync_timers        = false;
+    int gpu_wcache_hits       = 0;
+    int gpu_direct_hits       = 0;
+    int gpu_flash_hits        = 0;
     std::atomic<uint64_t> cpu_mm_deq_fallbacks{0};
     std::atomic<uint64_t> cpu_mm_gemm_fallbacks{0};
     std::atomic<uint64_t> cpu_mmid_deq_fallbacks{0};
     std::atomic<uint64_t> cpu_mmid_gemm_fallbacks{0};
-    int act_gpu_hits      = 0;
-    int act_host_hits     = 0;
-    int gpu_bwd_ops       = 0;
-    int cpu_bwd_ops       = 0;
-    int gpu_d2h_syncs     = 0;
-    int gpu_h2d_syncs     = 0;
+    int act_gpu_hits          = 0;
+    int act_spill_hits        = 0;
+    int act_host_hits         = 0;
+    int gpu_bwd_ops           = 0;
+    int cpu_bwd_ops           = 0;
+    int gpu_d2h_syncs         = 0;
+    int gpu_h2d_syncs         = 0;
+
+    void sync_if_timer() {
+#ifdef GGML_USE_CUDA
+        if (prof_this_seq && sync_timers && gpu_tape_active()) {
+            (void) amp_polish_gpu_sync();
+        }
+#endif
+    }
 
     bool gpu_tape_active() const {
 #ifdef GGML_USE_CUDA
@@ -1410,18 +1525,28 @@ struct AmpReverseTape::Impl {
 #endif
     }
 
+    bool copy_free_active() const {
+#if defined(GGML_USE_CUDA) && defined(AMP_HAVE_TAPE_LIVE)
+        return copy_free_opt_in && gpu_tape_active() && AmpReverseTape::copy_free_tape_env_enabled();
+#else
+        return false;
+#endif
+    }
+
     void ensure_gpu_pools() {
 #ifdef GGML_USE_CUDA
         if (!gpu_tape_active()) return;
-        if (!gpu_act_pool)  gpu_act_pool  = amp_gpu_act_pool_create(0);
-        if (!gpu_grad_pool) gpu_grad_pool = amp_gpu_grad_pool_create(0);
+        if (!gpu_act_pool)      gpu_act_pool      = amp_gpu_act_pool_create(0);
+        if (!gpu_grad_pool)     gpu_grad_pool     = amp_gpu_grad_pool_create(0);
+        if (!pinned_spill_pool) pinned_spill_pool = amp_pinned_spill_create(0);
 #endif
     }
 
     void destroy_gpu_pools() {
 #ifdef GGML_USE_CUDA
-        if (gpu_grad_pool) { amp_gpu_grad_pool_destroy(gpu_grad_pool); gpu_grad_pool = nullptr; }
-        if (gpu_act_pool)  { amp_gpu_act_pool_destroy(gpu_act_pool);   gpu_act_pool  = nullptr; }
+        if (gpu_grad_pool)     { amp_gpu_grad_pool_destroy(gpu_grad_pool);         gpu_grad_pool     = nullptr; }
+        if (gpu_act_pool)      { amp_gpu_act_pool_destroy(gpu_act_pool);           gpu_act_pool      = nullptr; }
+        if (pinned_spill_pool) { amp_pinned_spill_destroy(pinned_spill_pool);      pinned_spill_pool = nullptr; }
 #endif
     }
 
@@ -1445,12 +1570,49 @@ struct AmpReverseTape::Impl {
     }
 
     void reset_nodes() {
+#ifdef GGML_USE_CUDA
+        if (gpu_grad_pool) {
+            for (auto & kv : sweep_widen_cache) {
+                if (kv.second.first && kv.second.second > 0) {
+                    amp_gpu_grad_pool_release(gpu_grad_pool, kv.second.first, (size_t) kv.second.second);
+                }
+            }
+        }
+#endif
+        sweep_widen_cache.clear();
         nodes.clear();
         ptr_to_idx.clear();
         name_to_idx.clear();
         small_weight_gpu_cache.clear();
         if (gpu_act_pool) amp_gpu_act_pool_reset(gpu_act_pool);
+        if (pinned_spill_pool) amp_pinned_spill_reset(pinned_spill_pool);
         sched_copies_bridged = 0;
+    }
+
+    void record_live_miss_if_pruned(size_t idx, const TapeNode & nd, int operand) {
+#ifdef AMP_HAVE_TAPE_LIVE
+        if (active_live_plan && !active_live_plan->plan.full_capture_used &&
+            idx < active_live_plan->plan.need_val.size() &&
+            !active_live_plan->plan.need_val[idx] &&
+            operand == -1) {
+            if (any_hook_fired_this_seq) {
+                // Never retry after hooks have already accumulated (+=) into caller state.
+                live_miss_hard_fail = true;
+                fprintf(stderr, "[amp-tape-live] MISS node=%zu op=%d name=%s after hook already fired - "
+                                "aborting (rerun with AMP_TAPE_LIVENESS=0 to avoid double-counting gradients)\n",
+                        idx, (int) nd.op, nd.name.c_str());
+                return;
+            }
+            const auto act = live_tracker.report_miss(idx, nd.op, operand, nd.name.c_str(), stderr);
+            if (act == amp_tape_live::MissAction::RetryFullCapture) {
+                live_miss_retry = true;
+            } else {
+                live_miss_hard_fail = true;
+            }
+        }
+#else
+        (void) idx; (void) nd; (void) operand;
+#endif
     }
 
     const float * get_gpu_val(const ggml_tensor * p, int64_t ne_out[4]) {
@@ -1461,20 +1623,85 @@ struct AmpReverseTape::Impl {
         if (it != ptr_to_idx.end()) {
             if (it->second < used_mask.size()) used_mask[it->second] |= CAP_NEED_VAL;
             auto & nd = nodes[it->second];
-            if (nd.has_gpu_val && nd.gpu_val) {
-                for (int d = 0; d < 4; ++d) ne_out[d] = nd.ne[d];
-                return nd.gpu_val;
+            if (nd.has_gpu_val && nd.gpu_native_ptr && nd.gpu_nel > 0) {
+                if (nd.gpu_native_type == GGML_TYPE_F32) {
+                    for (int d = 0; d < 4; ++d) ne_out[d] = nd.ne[d];
+                    return static_cast<const float *>(nd.gpu_native_ptr);
+                }
+                if (nd.gpu_native_type == GGML_TYPE_F16 || nd.gpu_native_type == GGML_TYPE_BF16) {
+                    auto wit = sweep_widen_cache.find(p);
+                    if (wit != sweep_widen_cache.end() && wit->second.first) {
+                        for (int d = 0; d < 4; ++d) ne_out[d] = nd.ne[d];
+                        return wit->second.first;
+                    }
+                    const auto at0 = prof_this_seq ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                    float * d_wide = gpu_grad_pool ? amp_gpu_grad_pool_acquire(gpu_grad_pool, (size_t) nd.gpu_nel) : nullptr;
+                    if (prof_this_seq) {
+                        ms_bwd_alloc += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - at0).count();
+                        ++cnt_alloc;
+                        bytes_alloc += (uint64_t) nd.gpu_nel * sizeof(float);
+                    }
+                    if (d_wide && amp_polish_gpu_widen_to_f32_async(nd.gpu_native_ptr, (int) nd.gpu_native_type, nd.gpu_nel, d_wide)) {
+                        sweep_widen_cache.emplace(p, std::make_pair(d_wide, nd.gpu_nel));
+                        for (int d = 0; d < 4; ++d) ne_out[d] = nd.ne[d];
+                        return d_wide;
+                    }
+                    if (d_wide && gpu_grad_pool) amp_gpu_grad_pool_release(gpu_grad_pool, d_wide, (size_t) nd.gpu_nel);
+                }
+            }
+            if (nd.has_spill_val && nd.spill_native_ptr && nd.gpu_nel > 0 &&
+                (nd.spill_native_type == GGML_TYPE_F32 || nd.spill_native_type == GGML_TYPE_F16 || nd.spill_native_type == GGML_TYPE_BF16)) {
+                auto wit = sweep_widen_cache.find(p);
+                if (wit != sweep_widen_cache.end() && wit->second.first) {
+                    for (int d = 0; d < 4; ++d) ne_out[d] = nd.ne[d];
+                    return wit->second.first;
+                }
+                const auto at0 = prof_this_seq ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                float * d_wide = gpu_grad_pool ? amp_gpu_grad_pool_acquire(gpu_grad_pool, (size_t) nd.gpu_nel) : nullptr;
+                if (prof_this_seq) {
+                    ms_bwd_alloc += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - at0).count();
+                    ++cnt_alloc;
+                    bytes_alloc += (uint64_t) nd.gpu_nel * sizeof(float);
+                }
+                const auto ht0 = prof_this_seq ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                const int eb = amp_polish_native_elem_bytes((int) nd.spill_native_type);
+                const bool up_ok = d_wide && amp_polish_gpu_upload_native_to_f32(
+                    nd.spill_native_ptr, (int) nd.spill_native_type, nd.gpu_nel, d_wide, nullptr);
+                if (prof_this_seq) {
+                    sync_if_timer();
+                    ms_bwd_h2d += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ht0).count();
+                    ++cnt_h2d;
+                    bytes_h2d += (uint64_t) nd.gpu_nel * (uint64_t) std::max(0, eb);
+                }
+                if (up_ok) {
+                    sweep_widen_cache.emplace(p, std::make_pair(d_wide, nd.gpu_nel));
+                    ++gpu_h2d_syncs;
+                    for (int d = 0; d < 4; ++d) ne_out[d] = nd.ne[d];
+                    return d_wide;
+                }
+                if (d_wide && gpu_grad_pool) amp_gpu_grad_pool_release(gpu_grad_pool, d_wide, (size_t) nd.gpu_nel);
             }
             if (nd.has_val && !nd.val_f32.empty()) {
+                const auto ht0 = prof_this_seq ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 float * d_slot = amp_gpu_act_pool_alloc(gpu_act_pool, nd.val_f32.size());
                 if (d_slot && amp_polish_gpu_copy_h2d(nd.val_f32.data(), d_slot, (int64_t) nd.val_f32.size())) {
                     nd.has_gpu_val = true;
+                    nd.gpu_native_ptr = d_slot;
+                    nd.gpu_native_type = GGML_TYPE_F32;
                     nd.gpu_val = d_slot;
                     nd.gpu_nel = (int64_t) nd.val_f32.size();
                     ++gpu_h2d_syncs;
+                    if (prof_this_seq) {
+                        ms_bwd_h2d += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ht0).count();
+                        ++cnt_h2d;
+                        bytes_h2d += (uint64_t) nd.val_f32.size() * sizeof(float);
+                    }
                     for (int d = 0; d < 4; ++d) ne_out[d] = nd.ne[d];
-                    return nd.gpu_val;
+                    return d_slot;
                 }
+            }
+            if (!nd.has_gpu_val && !nd.has_spill_val && !nd.has_val) {
+                record_live_miss_if_pruned(it->second, nd, /*operand=*/-1);
             }
         }
         // Small weight or input leaf: cache directly in GPU activation slab pool for the sequence.
@@ -1500,10 +1727,16 @@ struct AmpReverseTape::Impl {
             }
             const auto * hv = get_val(p, ne_out);
             if (hv && (int64_t) hv->size() == pnel) {
+                const auto ht0 = prof_this_seq ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 float * d_slot = amp_gpu_act_pool_alloc(gpu_act_pool, (size_t) pnel);
                 if (d_slot && amp_polish_gpu_copy_h2d(hv->data(), d_slot, pnel)) {
                     small_weight_gpu_cache.emplace(p, std::make_pair(d_slot, pnel));
                     ++gpu_h2d_syncs;
+                    if (prof_this_seq) {
+                        ms_bwd_h2d += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ht0).count();
+                        ++cnt_h2d;
+                        bytes_h2d += (uint64_t) pnel * sizeof(float);
+                    }
                     return d_slot;
                 }
             }
@@ -1517,11 +1750,47 @@ struct AmpReverseTape::Impl {
         if (it != ptr_to_idx.end()) {
             if (it->second < used_mask.size()) used_mask[it->second] |= CAP_NEED_VAL;
             auto & nd = nodes[it->second];
-            if (!nd.has_val && nd.has_gpu_val && nd.gpu_val && nd.gpu_nel > 0) {
+            if (!nd.has_val && nd.has_spill_val && nd.spill_native_ptr && nd.gpu_nel > 0) {
                 nd.val_f32.resize((size_t) nd.gpu_nel);
-                if (amp_polish_gpu_copy_d2h(nd.gpu_val, nd.val_f32.data(), nd.gpu_nel)) {
+                if (nd.spill_native_type == GGML_TYPE_F32) {
+                    std::memcpy(nd.val_f32.data(), nd.spill_native_ptr, (size_t) nd.gpu_nel * sizeof(float));
+                    nd.has_val = true;
+                } else if (nd.spill_native_type == GGML_TYPE_F16) {
+                    ggml_fp16_to_fp32_row(reinterpret_cast<const ggml_fp16_t *>(nd.spill_native_ptr), nd.val_f32.data(), nd.gpu_nel);
+                    nd.has_val = true;
+                } else if (nd.spill_native_type == GGML_TYPE_BF16) {
+                    ggml_bf16_to_fp32_row(reinterpret_cast<const ggml_bf16_t *>(nd.spill_native_ptr), nd.val_f32.data(), nd.gpu_nel);
+                    nd.has_val = true;
+                } else {
+                    nd.val_f32.clear();
+                }
+            }
+            if (!nd.has_val && nd.has_gpu_val && nd.gpu_native_ptr && nd.gpu_nel > 0) {
+                const auto dt0 = prof_this_seq ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                const int eb = amp_polish_native_elem_bytes((int) nd.gpu_native_type);
+                nd.val_f32.resize((size_t) nd.gpu_nel);
+                bool d2h_ok = false;
+                if (nd.gpu_native_type == GGML_TYPE_F32) {
+                    d2h_ok = amp_polish_gpu_copy_d2h(static_cast<const float *>(nd.gpu_native_ptr), nd.val_f32.data(), nd.gpu_nel);
+                } else if (nd.gpu_native_type == GGML_TYPE_F16 || nd.gpu_native_type == GGML_TYPE_BF16) {
+                    std::vector<uint16_t> raw((size_t) nd.gpu_nel);
+                    if (amp_polish_gpu_copy_d2h_bytes(nd.gpu_native_ptr, raw.data(), (size_t) nd.gpu_nel * 2u)) {
+                        if (nd.gpu_native_type == GGML_TYPE_F16) {
+                            ggml_fp16_to_fp32_row(reinterpret_cast<const ggml_fp16_t *>(raw.data()), nd.val_f32.data(), nd.gpu_nel);
+                        } else {
+                            ggml_bf16_to_fp32_row(reinterpret_cast<const ggml_bf16_t *>(raw.data()), nd.val_f32.data(), nd.gpu_nel);
+                        }
+                        d2h_ok = true;
+                    }
+                }
+                if (d2h_ok) {
                     nd.has_val = true;
                     ++gpu_d2h_syncs;
+                    if (prof_this_seq) {
+                        ms_bwd_d2h += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - dt0).count();
+                        ++cnt_d2h;
+                        bytes_d2h += (uint64_t) nd.gpu_nel * (uint64_t) std::max(0, eb);
+                    }
                 } else {
                     nd.val_f32.clear();
                 }
@@ -1529,6 +1798,9 @@ struct AmpReverseTape::Impl {
             if (nd.has_val) {
                 for (int d = 0; d < 4; ++d) ne_out[d] = nd.ne[d];
                 return &nd.val_f32;
+            }
+            if (!nd.has_gpu_val && !nd.has_spill_val) {
+                record_live_miss_if_pruned(it->second, nd, /*operand=*/-1);
             }
         }
         // Small weight or input leaf (1D norms, 2D HC norms/base/scale, graph inputs): readable cleanly.
@@ -1574,10 +1846,30 @@ AmpReverseTape::~AmpReverseTape() {
 
 void AmpReverseTape::set_allowed_weights(const std::unordered_set<std::string> & names) {
     impl_->allowed_weights = names;
+#ifdef AMP_HAVE_TAPE_LIVE
+    impl_->live_plans.clear();
+    impl_->active_live_plan = nullptr;
+#endif
+    impl_->cf_disabled_keys.clear();
+    impl_->cf_last_gf_flagged = false;
+    impl_->cf_last_gf_ptr = nullptr;
+    impl_->cf_last_gf_nodes.clear();
+    impl_->cf_last_gf_orig_src.clear();
+    impl_->cf_last_gf_orig_view_src.clear();
 }
 void AmpReverseTape::set_target_weights(const std::unordered_set<std::string> & names) {
     impl_->target_weights = names;
     impl_->cap_profiles.clear();
+#ifdef AMP_HAVE_TAPE_LIVE
+    impl_->live_plans.clear();
+    impl_->active_live_plan = nullptr;
+#endif
+    impl_->cf_disabled_keys.clear();
+    impl_->cf_last_gf_flagged = false;
+    impl_->cf_last_gf_ptr = nullptr;
+    impl_->cf_last_gf_nodes.clear();
+    impl_->cf_last_gf_orig_src.clear();
+    impl_->cf_last_gf_orig_view_src.clear();
 }
 void AmpReverseTape::set_use_cuda(bool use_cuda) { impl_->use_cuda = use_cuda; }
 void AmpReverseTape::set_n_threads(int n_threads) { impl_->n_threads = std::max(1, n_threads); }
@@ -1595,6 +1887,16 @@ void AmpReverseTape::set_enable_gdn_grad(bool enable) {
     if (impl_->enable_gdn_grad != enable) {
         impl_->enable_gdn_grad = enable;
         impl_->cap_profiles.clear();
+#ifdef AMP_HAVE_TAPE_LIVE
+        impl_->live_plans.clear();
+        impl_->active_live_plan = nullptr;
+#endif
+        impl_->cf_disabled_keys.clear();
+        impl_->cf_last_gf_flagged = false;
+        impl_->cf_last_gf_ptr = nullptr;
+        impl_->cf_last_gf_nodes.clear();
+    impl_->cf_last_gf_orig_src.clear();
+    impl_->cf_last_gf_orig_view_src.clear();
     }
 }
 void AmpReverseTape::set_strict_unhandled(bool strict) { impl_->strict_unhandled = strict; }
@@ -1604,6 +1906,16 @@ void AmpReverseTape::set_profile_first_seq(bool enable) { impl_->profile_first_s
 void AmpReverseTape::set_need_linear_y_fn(AmpNeedLinearYFn fn) {
     impl_->need_linear_y_fn = std::move(fn);
     impl_->cap_profiles.clear();
+#ifdef AMP_HAVE_TAPE_LIVE
+    impl_->live_plans.clear();
+    impl_->active_live_plan = nullptr;
+#endif
+    impl_->cf_disabled_keys.clear();
+    impl_->cf_last_gf_flagged = false;
+    impl_->cf_last_gf_ptr = nullptr;
+    impl_->cf_last_gf_nodes.clear();
+    impl_->cf_last_gf_orig_src.clear();
+    impl_->cf_last_gf_orig_view_src.clear();
 }
 void AmpReverseTape::set_row_mul_fn(AmpRowMulFn fn) { impl_->row_mul_fn = std::move(fn); }
 void AmpReverseTape::set_cuda_logit_targets_fn(AmpBuildCudaTargetsFn fn) { impl_->cuda_targets_fn = std::move(fn); }
@@ -1616,11 +1928,356 @@ void AmpReverseTape::clear_weight_cache() {
 void AmpReverseTape::set_polish_mode(bool enable) {
     impl_->polish_mode = enable;
     impl_->cap_profiles.clear();
+#ifdef AMP_HAVE_TAPE_LIVE
+    impl_->live_plans.clear();
+    impl_->active_live_plan = nullptr;
+#endif
+    impl_->cf_disabled_keys.clear();
+    impl_->cf_last_gf_flagged = false;
+    impl_->cf_last_gf_ptr = nullptr;
+    impl_->cf_last_gf_nodes.clear();
+    impl_->cf_last_gf_orig_src.clear();
+    impl_->cf_last_gf_orig_view_src.clear();
     if (enable && !std::getenv("AMP_YAQA_MAX_MASK_ELEMS")) impl_->max_mask_elems = 16777216;
+}
+
+bool AmpReverseTape::copy_free_tape_env_enabled() {
+    const char * e = std::getenv("AMP_POLISH_COPY_FREE_TAPE");
+    if (!e || !e[0]) return true; // default ON when GPU tape is active
+    return e[0] != '0';
+}
+
+void AmpReverseTape::set_copy_free_tape(bool enable) {
+    impl_->copy_free_opt_in = enable;
+}
+
+void AmpReverseTape::detach_copy_free(llama_context * lctx) {
+    auto & imp = *impl_;
+    if (!lctx || imp.cf_lctx == lctx) {
+        if (imp.cf_attached && imp.cf_lctx) {
+            llama_set_pre_alloc_callback(imp.cf_lctx, nullptr, nullptr);
+        }
+        if (imp.cf_eval_cleared && imp.cf_lctx) {
+            llama_set_eval_callback(imp.cf_lctx, AmpReverseTape::eval_callback, this);
+        }
+        imp.cf_attached = false;
+        imp.cf_eval_cleared = false;
+        imp.cf_active_for_next = false;
+        imp.cf_lctx = nullptr;
+        imp.cf_last_gf_ptr = nullptr;
+        imp.cf_last_gf_flagged = false;
+        imp.cf_last_gf_nodes.clear();
+        imp.cf_last_gf_orig_src.clear();
+        imp.cf_last_gf_orig_view_src.clear();
+    }
+}
+
+bool AmpReverseTape::last_seq_used_copy_free() const {
+    return impl_ && impl_->cf_used_this_seq;
+}
+
+#ifdef GGML_USE_CUDA
+static bool amp_ptr_on_cuda_device(const void * ptr, int expected_dev) {
+    if (!ptr || expected_dev < 0) return false;
+    cudaPointerAttributes attr{};
+    if (cudaPointerGetAttributes(&attr, ptr) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    return attr.type == cudaMemoryTypeDevice && attr.device == expected_dev;
+}
+#endif
+
+static const ggml_tensor * amp_cf_root_tensor(const ggml_tensor * t) {
+    const ggml_tensor * cur = t;
+    int guard = 0;
+    while (cur && cur->view_src && guard++ < 16) {
+        cur = cur->view_src;
+    }
+    return cur;
+}
+
+void AmpReverseTape::pre_alloc_callback(struct ggml_cgraph * gf, void * user_data) {
+    auto * self = reinterpret_cast<AmpReverseTape *>(user_data);
+    if (!self || !self->impl_ || !gf) return;
+    auto & imp = *self->impl_;
+    imp.cf_last_gf_ptr = gf;
+    imp.cf_last_gf_flagged = false;
+    imp.cf_last_gf_nodes.clear();
+    imp.cf_last_gf_orig_src.clear();
+    imp.cf_last_gf_orig_view_src.clear();
+    imp.cf_nodes_flagged = 0;
+    imp.cf_flagged_bytes = 0;
+    if (!imp.cf_active_for_next) return;
+#if defined(GGML_USE_CUDA) && defined(AMP_HAVE_TAPE_LIVE)
+    auto lpit = imp.live_plans.find(imp.cf_pending_cap_key);
+    if (lpit == imp.live_plans.end() || lpit->second.active_hooks != imp.cf_pending_hooks) {
+        imp.cf_last_safe = false;
+        return;
+    }
+    const auto & entry = lpit->second;
+    const int n_nodes = ggml_graph_n_nodes(gf);
+    if (n_nodes <= 0 || (size_t) n_nodes != entry.ops.size() || entry.plan.full_capture_used) {
+        imp.cf_last_safe = false;
+        return;
+    }
+    // Verify exact graph topology (op + nelements) against the S5 live plan.
+    std::vector<ggml_tensor *> gf_nodes((size_t) n_nodes, nullptr);
+    std::vector<std::array<const ggml_tensor *, kMaxTapeSrc>> orig_src((size_t) n_nodes);
+    std::vector<const ggml_tensor *> orig_view((size_t) n_nodes, nullptr);
+    for (int i = 0; i < n_nodes; ++i) {
+        ggml_tensor * t = ggml_graph_node(gf, i);
+        if (!t || t->op != entry.ops[(size_t) i] || ggml_nelements(t) != entry.nels[(size_t) i]) {
+            imp.cf_last_safe = false;
+            return;
+        }
+        gf_nodes[(size_t) i] = t;
+        for (int s = 0; s < kMaxTapeSrc; ++s) orig_src[(size_t) i][(size_t) s] = t->src[s];
+        orig_view[(size_t) i] = t->view_src;
+    }
+    // Safety check: reject copy-free on this graph if any in-place writer mutates a needed node AFTER it is produced.
+    std::unordered_map<const ggml_tensor *, int> last_write_idx;
+    for (int j = 0; j < n_nodes; ++j) {
+        const ggml_tensor * w = gf_nodes[(size_t) j];
+        const ggml_tensor * mutated = nullptr;
+        if (w->op == GGML_OP_SET_ROWS) {
+            const ggml_tensor * dst_mut = w->src[2] ? w->src[2] : w->view_src;
+            if (dst_mut) mutated = amp_cf_root_tensor(dst_mut);
+        } else if (w->op == GGML_OP_QSA_POOL_UPDATE && w->src[5]) {
+            mutated = amp_cf_root_tensor(w->src[5]);
+        } else if (w->op == GGML_OP_SJKVARN_SEAL && w->src[0]) {
+            mutated = amp_cf_root_tensor(w->src[0]);
+        } else if (w->view_src && !amp_tape_live::is_view_alias_op(w->op)) {
+            mutated = amp_cf_root_tensor(w->view_src);
+        }
+        if (mutated) {
+            last_write_idx[mutated] = j;
+        }
+    }
+    uint64_t total_bytes = 0;
+    std::unordered_set<ggml_tensor *> to_flag;
+    to_flag.reserve((size_t) n_nodes / 2 + 16);
+    auto queue_flag = [&](ggml_tensor * t) {
+        ggml_tensor * cur = t;
+        int guard = 0;
+        while (cur && guard++ < 16) {
+            if (cur->buffer != nullptr) break;
+            if (cur->op == GGML_OP_NONE) {
+                if (!imp.is_model_weight(cur)) {
+                    ggml_set_output(cur);
+                }
+                cur = cur->view_src;
+                continue;
+            }
+            if (to_flag.insert(cur).second) {
+                if (!cur->view_src) {
+                    const size_t nb = ggml_nbytes(cur);
+                    total_bytes += (uint64_t) nb;
+                }
+            }
+            cur = cur->view_src;
+        }
+    };
+    for (int i = 0; i < n_nodes; ++i) {
+        ggml_tensor * t = gf_nodes[(size_t) i];
+        const bool need_v = (size_t) i < entry.plan.need_val.size() && entry.plan.need_val[(size_t) i];
+        if (need_v) {
+            const ggml_tensor * root = amp_cf_root_tensor(t);
+            auto wit = last_write_idx.find(root);
+            if (wit != last_write_idx.end() && wit->second > i) {
+                // An in-place writer later in the graph overwrites this node's backing storage;
+                // fall back to eval_callback so the pre-overwrite value is captured safely.
+                imp.cf_last_safe = false;
+                return;
+            }
+            queue_flag(t);
+        }
+        // Keep auxiliary inputs live as well (indices, masks, conv kernels, HC params), including
+        // GGML_OP_NONE input tensors so scheduler device copies inherit GGML_TENSOR_FLAG_OUTPUT
+        // and ggml_gallocr never overwrites them before copy-free backward reads them.
+        auto flag_if_computed = [&](ggml_tensor * s) {
+            if (!s || imp.is_model_weight(s)) return;
+            if (s->buffer && ggml_backend_buffer_get_usage(s->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) return;
+            if (s->op == GGML_OP_NONE) {
+                if (s->buffer == nullptr) {
+                    ggml_set_output(s);
+                }
+                return;
+            }
+            queue_flag(s);
+        };
+        if (t->op == GGML_OP_SET_ROWS) {
+            flag_if_computed(t->src[1]);
+        } else if (t->op == GGML_OP_ROPE) {
+            flag_if_computed(t->src[1]);
+            flag_if_computed(t->src[2]);
+        } else if (t->op == GGML_OP_MUL_MAT_ID || t->op == GGML_OP_ADD_ID) {
+            flag_if_computed(t->src[2]);
+        } else if (t->op == GGML_OP_MUL_MAT_HILO_ID) {
+            flag_if_computed(t->src[3]);
+        } else if (t->op == GGML_OP_GET_ROWS || t->op == GGML_OP_SSM_CONV) {
+            flag_if_computed(t->src[1]);
+        } else if (t->op == GGML_OP_DSV4_HC_COMB) {
+            flag_if_computed(t->src[1]);
+            flag_if_computed(t->src[2]);
+        } else if (t->op == GGML_OP_FLASH_ATTN_EXT) {
+            flag_if_computed(t->src[3]);
+        }
+    }
+    // Check available VRAM before committing to persistent gallocr output buffers.
+    size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && total_b > 0) {
+        const size_t reserve = std::min<size_t>(2ULL << 30, total_b / 8u);
+        size_t max_cf_bytes = (free_b > reserve) ? (free_b - reserve) : 0u;
+        if (const char * env_mib = std::getenv("AMP_POLISH_COPY_FREE_MAX_MIB")) {
+            const long long v = std::atoll(env_mib);
+            if (v >= 0) max_cf_bytes = std::min<size_t>(max_cf_bytes, (size_t) v << 20);
+        }
+        if (total_bytes > max_cf_bytes) {
+            imp.cf_last_safe = false;
+            return;
+        }
+    }
+    for (ggml_tensor * ft : to_flag) {
+        ggml_set_output(ft);
+    }
+    imp.cf_last_gf_nodes = std::move(gf_nodes);
+    imp.cf_last_gf_orig_src = std::move(orig_src);
+    imp.cf_last_gf_orig_view_src = std::move(orig_view);
+    imp.cf_nodes_flagged = (int32_t) to_flag.size();
+    imp.cf_flagged_bytes = total_bytes;
+    imp.cf_last_cap_key  = imp.cf_pending_cap_key;
+    imp.cf_last_gf_flagged = true;
+    imp.cf_last_safe = true;
+#else
+    imp.cf_last_safe = false;
+#endif
 }
 
 bool AmpReverseTape::unfused_callback(struct ggml_tensor * t, bool ask, void *) {
     return !ask || (t && t->op != GGML_OP_NONE);
+}
+
+static void amp_capture_node_aux(
+        TapeNode & nd_ref,
+        const ggml_tensor * t_ref,
+        bool gpu_tape_on,
+        int tape_cuda_dev,
+        int64_t max_mask_elems,
+        std::function<void()> ensure_pools_fn,
+        AmpGpuActSlabPool ** gpu_act_pool_pp) {
+    if (nd_ref.op == GGML_OP_SET_ROWS && t_ref->src[1]) {
+        capture_tensor_i64(t_ref->src[1], nd_ref.aux_i64);
+    } else if (nd_ref.op == GGML_OP_ROPE) {
+        if (t_ref->src[1]) capture_tensor_i32(t_ref->src[1], nd_ref.aux_i32);
+        if (t_ref->src[2]) capture_tensor_f32(t_ref->src[2], nd_ref.aux_f32);
+    } else if (nd_ref.op == GGML_OP_MUL_MAT_ID && t_ref->src[2]) {
+        capture_tensor_i32(t_ref->src[2], nd_ref.aux_i32);
+    } else if (nd_ref.op == GGML_OP_MUL_MAT_HILO_ID && t_ref->src[3]) {
+        capture_tensor_i32(t_ref->src[3], nd_ref.aux_i32);
+    } else if (nd_ref.op == GGML_OP_GET_ROWS && t_ref->src[1]) {
+        capture_tensor_i32(t_ref->src[1], nd_ref.aux_i32);
+    } else if (nd_ref.op == GGML_OP_ADD_ID && t_ref->src[2]) {
+        capture_tensor_i32(t_ref->src[2], nd_ref.aux_i32);
+    } else if (nd_ref.op == GGML_OP_DSV4_HC_COMB) {
+        if (t_ref->src[1]) capture_tensor_f32(t_ref->src[1], nd_ref.aux_f32);
+        if (t_ref->src[2]) capture_tensor_f32(t_ref->src[2], nd_ref.aux_f32_2);
+    } else if (nd_ref.op == GGML_OP_FLASH_ATTN_EXT && t_ref->src[3]) {
+        const ggml_tensor * mask = t_ref->src[3];
+        const int64_t kv = t_ref->src[1]->ne[1];
+        if (ggml_flash_attn_ext_is_kqpos(t_ref) || ggml_kqpos_input_is(mask)) {
+            if (kv > 0 && capture_tensor_i32(mask, nd_ref.aux_i32) &&
+                nd_ref.aux_i32.size() >= (size_t) GGML_KQPOS_HDR) {
+                ggml_pos_mask_params pm{};
+                std::memcpy(&pm, nd_ref.aux_i32.data(), sizeof(pm));
+                const int64_t need_ints = (int64_t) GGML_KQPOS_HDR + ggml_pos_mask_desc_ints(pm);
+                if (pm.n_kv == kv && pm.n_rows > 0 && pm.n_groups > 0 &&
+                    pm.n_rows <= max_mask_elems / kv &&
+                    (int64_t) nd_ref.aux_i32.size() >= need_ints) {
+                    nd_ref.aux_f32.resize((size_t) ((int64_t) pm.n_rows * kv));
+                    ggml_pos_mask_fill_host(pm, nd_ref.aux_i32.data() + GGML_KQPOS_HDR,
+                                            nd_ref.aux_f32.data(), sizeof(float), /*packed=*/false);
+                }
+            }
+        } else if (mask->type == GGML_TYPE_I32) {
+            const int64_t words = mask->ne[0];
+            const int64_t rows  = ggml_nrows(mask);
+            if (kv > 0 && words * 32 >= kv && rows > 0 && rows <= max_mask_elems / kv) {
+                bool gpu_unpacked = false;
+#if defined(GGML_USE_CUDA) && defined(AMP_HAVE_TAPE_MISC)
+                ggml_backend_buffer_t mbuf = tensor_backing_buffer(mask);
+                if (gpu_tape_on && mbuf && mask->data && !ggml_backend_buffer_is_host(mbuf) &&
+                    amp_ptr_on_cuda_device(mask->data, tape_cuda_dev) &&
+                    ggml_is_contiguous(mask) && mask->nb[0] == sizeof(int32_t) &&
+                    amp::tape_misc::op_enabled(amp::tape_misc::OP_MASK_UNPACK)) {
+                    ensure_pools_fn();
+                    const int64_t m_nel = rows * kv;
+                    float * d_unpacked = (gpu_act_pool_pp && *gpu_act_pool_pp)
+                        ? amp_gpu_act_pool_alloc(*gpu_act_pool_pp, (size_t) m_nel) : nullptr;
+                    if (d_unpacked) {
+                        cudaStream_t st = static_cast<cudaStream_t>(amp_polish_gpu_stream_ptr());
+                        const auto ust = amp::tape_misc::mask_unpack_1bit_i32_to_f32(
+                            reinterpret_cast<const int32_t *>(mask->data),
+                            words, words, rows, kv, d_unpacked, st);
+                        if (ust == amp::tape_misc::LaunchStatus::OK) {
+                            if (amp_polish_gpu_sync()) {
+                                nd_ref.aux_gpu_mask     = d_unpacked;
+                                nd_ref.aux_gpu_mask_nel = m_nel;
+                                nd_ref.aux_gpu_mask_ok  = true;
+                                gpu_unpacked        = true;
+                            } else {
+                                nd_ref.aux_gpu_mask_fail_after_write = true;
+                            }
+                        } else if (ust == amp::tape_misc::LaunchStatus::FAILED_AFTER_WRITE) {
+                            nd_ref.aux_gpu_mask_fail_after_write = true;
+                            gpu_unpacked = true;
+                        }
+                    }
+                }
+#else
+                (void) gpu_tape_on; (void) ensure_pools_fn; (void) gpu_act_pool_pp;
+#endif
+                if (!gpu_unpacked && capture_tensor_i32(mask, nd_ref.aux_i32) && (int64_t) nd_ref.aux_i32.size() == rows * words) {
+                    nd_ref.aux_f32.resize((size_t) (rows * kv));
+                    for (int64_t r = 0; r < rows; ++r) {
+                        const uint32_t * mw = reinterpret_cast<const uint32_t *>(nd_ref.aux_i32.data() + (size_t) (r * words));
+                        float * dst = nd_ref.aux_f32.data() + (size_t) (r * kv);
+                        for (int64_t j = 0; j < kv; ++j) {
+                            dst[(size_t) j] = ((mw[(size_t) (j >> 5)] >> (j & 31)) & 1u) ? 0.0f : -INFINITY;
+                        }
+                    }
+                    nd_ref.aux_i32.clear();
+                    nd_ref.aux_i32.shrink_to_fit();
+                }
+            }
+        } else {
+            const int64_t rows = ggml_nrows(mask);
+            if (kv > 0 && rows > 0 && rows <= max_mask_elems / kv) {
+                if (mask->type == GGML_TYPE_I32 && mask->ne[0] == (kv + 31) / 32 && capture_tensor_i32(mask, nd_ref.aux_i32)) {
+                    nd_ref.aux_f32.resize((size_t) (rows * kv));
+                    for (int64_t r = 0; r < rows; ++r) {
+                        for (int64_t j = 0; j < kv; ++j) {
+                            const uint32_t bits = (uint32_t) nd_ref.aux_i32[(size_t) (r * mask->ne[0] + j / 32)];
+                            nd_ref.aux_f32[(size_t) (r * kv + j)] = ((bits >> (j % 32)) & 1u) ? 0.0f : -INFINITY;
+                        }
+                    }
+                } else if (mask->type == GGML_TYPE_I64 && mask->ne[0] == 1 && capture_tensor_i64(mask, nd_ref.aux_i64)) {
+                    nd_ref.aux_f32.assign((size_t) (rows * kv), -INFINITY);
+                    for (int64_t r = 0; r < rows; ++r) {
+                        const int64_t n = std::clamp<int64_t>(nd_ref.aux_i64[(size_t) r], 0, kv);
+                        std::fill_n(nd_ref.aux_f32.data() + r * kv, n, 0.0f);
+                    }
+                } else if (mask->ne[0] == kv) {
+                    capture_tensor_f32(mask, nd_ref.aux_f32, max_mask_elems);
+                }
+            }
+        }
+    } else if (nd_ref.op == GGML_OP_SSM_CONV && t_ref->src[1]) {
+        if (ggml_nelements(t_ref->src[1]) <= 8388608LL &&
+            (t_ref->src[1]->type == GGML_TYPE_F32 || t_ref->src[1]->type == GGML_TYPE_F16 || t_ref->src[1]->type == GGML_TYPE_BF16)) {
+            capture_tensor_f32(t_ref->src[1], nd_ref.aux_f32);
+        }
+    }
 }
 
 bool AmpReverseTape::eval_callback(struct ggml_tensor * t, bool ask, void * user_data) {
@@ -1672,7 +2329,7 @@ bool AmpReverseTape::eval_callback(struct ggml_tensor * t, bool ask, void * user
                 }
                 return sp;
             };
-            for (int s = 0; s < 10; ++s) nd.src[s] = resolve_copy(t->src[s]);
+            for (int s = 0; s < kMaxTapeSrc; ++s) nd.src[s] = resolve_copy(t->src[s]);
             nd.view_src  = resolve_copy(t->view_src);
             nd.view_offs = t->view_offs;
             if (!nd.name.empty()) {
@@ -1685,6 +2342,14 @@ bool AmpReverseTape::eval_callback(struct ggml_tensor * t, bool ask, void * user
         const int64_t nel = nd.ne[0] * nd.ne[1] * nd.ne[2] * nd.ne[3];
         if (imp.skip_projection(nd)) return imp.polish_mode;
 
+#ifdef AMP_HAVE_TAPE_LIVE
+        if (imp.active_live_plan &&
+            idx < imp.active_live_plan->ops.size() &&
+            imp.active_live_plan->ops[idx] == nd.op &&
+            imp.active_live_plan->nels[idx] == nel) {
+            return imp.polish_mode || imp.active_live_plan->plan.should_capture_any(idx);
+        }
+#endif
         if (imp.active_cap_prof &&
             idx < imp.active_cap_prof->ops.size() &&
             imp.active_cap_prof->ops[idx] == nd.op &&
@@ -1699,15 +2364,29 @@ bool AmpReverseTape::eval_callback(struct ggml_tensor * t, bool ask, void * user
     if (it == imp.ptr_to_idx.end()) return true;
     const size_t idx = it->second;
     auto & nd = imp.nodes[idx];
-    if (imp.skip_projection(nd)) return true;
+    const bool is_proj_skip = imp.skip_projection(nd);
+    if (is_proj_skip && imp.model_has_post_chain == 0) return true;
     const int64_t nel = nd.ne[0] * nd.ne[1] * nd.ne[2] * nd.ne[3];
 
     uint8_t want = Impl::CAP_NEED_VAL | Impl::CAP_NEED_AUX;
-    if (imp.active_cap_prof &&
-        idx < imp.active_cap_prof->ops.size() &&
-        imp.active_cap_prof->ops[idx] == nd.op &&
-        imp.active_cap_prof->nels[idx] == nel) {
-        want = imp.active_cap_prof->mask[idx];
+    if (is_proj_skip) {
+        // Capture raw pre-post-chain lm_head logits u (when post_chain unknown or confirmed).
+        want = Impl::CAP_NEED_VAL;
+    } else {
+#ifdef AMP_HAVE_TAPE_LIVE
+        if (imp.active_live_plan &&
+            idx < imp.active_live_plan->ops.size() &&
+            imp.active_live_plan->ops[idx] == nd.op &&
+            imp.active_live_plan->nels[idx] == nel) {
+            want = imp.active_live_plan->plan.cap_mask(idx);
+        } else
+#endif
+        if (imp.active_cap_prof &&
+            idx < imp.active_cap_prof->ops.size() &&
+            imp.active_cap_prof->ops[idx] == nd.op &&
+            imp.active_cap_prof->nels[idx] == nel) {
+            want = imp.active_cap_prof->mask[idx];
+        }
     }
 
     if (!want) return true;
@@ -1715,7 +2394,10 @@ bool AmpReverseTape::eval_callback(struct ggml_tensor * t, bool ask, void * user
     ++imp.cap_nodes_taken;
     ggml_backend_buffer_t tbuf = tensor_backing_buffer(t);
     const bool big_y_cap = (nd.op == GGML_OP_MUL_MAT_ID || nd.op == GGML_OP_MUL_MAT) && (bool) imp.need_linear_y_fn;
-    int64_t val_cap = big_y_cap ? std::max<int64_t>(67108864LL, imp.base_val_cap) : imp.base_val_cap;
+    const int64_t eff_raw_logits_cap = std::max<int64_t>(134217728LL, 134217728LL * std::max<int64_t>(1, (int64_t) imp.n_seqs_cur));
+    int64_t val_cap = is_proj_skip
+        ? std::max<int64_t>(eff_raw_logits_cap, imp.base_val_cap) // scale raw-logits cap with B (up to 512 MiB F32/seq)
+        : (big_y_cap ? std::max<int64_t>(67108864LL, imp.base_val_cap) : imp.base_val_cap);
     // EXTREV-LONGCAL: oversized float nodes (deep K/V views) are captured within a per-sequence host-RAM budget.
     bool large_cap = false;
     if ((want & Impl::CAP_NEED_VAL) && nel > val_cap && imp.large_cap_budget > 0 && tbuf &&
@@ -1737,18 +2419,39 @@ bool AmpReverseTape::eval_callback(struct ggml_tensor * t, bool ask, void * user
             capture_tensor_i64(t, nd.val_i64);
         } else if (t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_F16 || t->type == GGML_TYPE_BF16) {
             bool captured_gpu = false;
-            if (imp.gpu_tape_active() && !ggml_backend_buffer_is_host(tbuf) &&
+            const int eb = amp_polish_native_elem_bytes((int) t->type);
+            if (imp.gpu_tape_active() && eb > 0 && !ggml_backend_buffer_is_host(tbuf) &&
                 ggml_is_contiguous(t) && t->nb[0] == ggml_type_size(t->type)) {
                 imp.ensure_gpu_pools();
+                const size_t nbytes = (size_t) nel * (size_t) eb;
                 if (imp.gpu_act_pool) {
-                    float * d_slot = amp_gpu_act_pool_alloc(imp.gpu_act_pool, (size_t) nel);
-                    if (d_slot && amp_polish_gpu_capture_to_f32(t->data, (int) t->type, nel, d_slot)) {
-                        nd.has_gpu_val = true;
-                        nd.gpu_val = d_slot;
-                        nd.gpu_nel = nel;
-                        captured_gpu = true;
+                    void * d_slot = amp_gpu_act_pool_alloc_bytes(imp.gpu_act_pool, nbytes);
+                    size_t copied = 0;
+                    if (d_slot && amp_polish_gpu_capture_native(t->data, (int) t->type, nel, d_slot, &copied)) {
+                        nd.has_gpu_val     = true;
+                        nd.gpu_native_ptr  = d_slot;
+                        nd.gpu_native_type = t->type;
+                        nd.gpu_val         = (t->type == GGML_TYPE_F32) ? static_cast<float *>(d_slot) : nullptr;
+                        nd.gpu_nel         = nel;
+                        captured_gpu       = true;
                         ++imp.act_gpu_hits;
-                        if (large_cap) imp.large_cap_used += (uint64_t) nel * sizeof(float);
+                        imp.bytes_cap_vram += (uint64_t) copied;
+                        if (large_cap) imp.large_cap_used += (uint64_t) copied;
+                    }
+                }
+                // Pinned spill ring overflow (zero OOM, zero pageable malloc / page faults)
+                if (!captured_gpu && imp.pinned_spill_pool) {
+                    void * p_slot = amp_pinned_spill_alloc(imp.pinned_spill_pool, nbytes);
+                    size_t copied = 0;
+                    if (p_slot && amp_polish_gpu_spill_d2h_native(t->data, (int) t->type, nel, p_slot, &copied)) {
+                        nd.has_spill_val     = true;
+                        nd.spill_native_ptr  = p_slot;
+                        nd.spill_native_type = t->type;
+                        nd.gpu_nel           = nel;
+                        captured_gpu         = true;
+                        ++imp.act_spill_hits;
+                        imp.bytes_cap_spill += (uint64_t) copied;
+                        if (large_cap) imp.large_cap_used += (uint64_t) copied;
                     }
                 }
             }
@@ -1762,91 +2465,92 @@ bool AmpReverseTape::eval_callback(struct ggml_tensor * t, bool ask, void * user
 
     // Capture auxiliary inputs (including GGML_OP_NONE leaves and strided top-k views):
     if (want & Impl::CAP_NEED_AUX) {
-        if (nd.op == GGML_OP_SET_ROWS && t->src[1]) {
-            capture_tensor_i64(t->src[1], nd.aux_i64);
-        } else if (nd.op == GGML_OP_ROPE) {
-            if (t->src[1]) capture_tensor_i32(t->src[1], nd.aux_i32);
-            if (t->src[2]) capture_tensor_f32(t->src[2], nd.aux_f32);
-        } else if (nd.op == GGML_OP_MUL_MAT_ID && t->src[2]) {
-            capture_tensor_i32(t->src[2], nd.aux_i32);
-        } else if (nd.op == GGML_OP_MUL_MAT_HILO_ID && t->src[3]) {
-            capture_tensor_i32(t->src[3], nd.aux_i32);
-        } else if (nd.op == GGML_OP_GET_ROWS && t->src[1]) {
-            capture_tensor_i32(t->src[1], nd.aux_i32);
-        } else if (nd.op == GGML_OP_ADD_ID && t->src[2]) {
-            capture_tensor_i32(t->src[2], nd.aux_i32);
-        } else if (nd.op == GGML_OP_DSV4_HC_COMB) {
-            if (t->src[1]) capture_tensor_f32(t->src[1], nd.aux_f32);
-            if (t->src[2]) capture_tensor_f32(t->src[2], nd.aux_f32_2);
-        } else if (nd.op == GGML_OP_FLASH_ATTN_EXT && t->src[3]) {
-            const ggml_tensor * mask = t->src[3];
-            const int64_t kv = t->src[1]->ne[1];
-            if (ggml_flash_attn_ext_is_kqpos(t) || ggml_kqpos_input_is(mask)) {
-                if (kv > 0 && capture_tensor_i32(mask, nd.aux_i32) &&
-                    nd.aux_i32.size() >= (size_t) GGML_KQPOS_HDR) {
-                    ggml_pos_mask_params pm{};
-                    std::memcpy(&pm, nd.aux_i32.data(), sizeof(pm));
-                    const int64_t need_ints = (int64_t) GGML_KQPOS_HDR + ggml_pos_mask_desc_ints(pm);
-                    if (pm.n_kv == kv && pm.n_rows > 0 && pm.n_groups > 0 &&
-                        pm.n_rows <= imp.max_mask_elems / kv &&
-                        (int64_t) nd.aux_i32.size() >= need_ints) {
-                        nd.aux_f32.resize((size_t) ((int64_t) pm.n_rows * kv));
-                        ggml_pos_mask_fill_host(pm, nd.aux_i32.data() + GGML_KQPOS_HDR,
-                                                nd.aux_f32.data(), sizeof(float), /*packed=*/false);
-                    }
-                }
-            } else if (mask->type == GGML_TYPE_I32) {
-                // Packed 1-bit attention selection mask (e.g. QSA kq_mask_qsa: [n_kv/32, n_rows] I32, bit (j&31) of word (j>>5) == 1 -> 0.0f else -INFINITY).
-                const int64_t words = mask->ne[0];
-                const int64_t rows  = ggml_nrows(mask);
-                if (kv > 0 && words * 32 >= kv && rows > 0 && rows <= imp.max_mask_elems / kv &&
-                    capture_tensor_i32(mask, nd.aux_i32) && (int64_t) nd.aux_i32.size() == rows * words) {
-                    nd.aux_f32.resize((size_t) (rows * kv));
-                    for (int64_t r = 0; r < rows; ++r) {
-                        const uint32_t * mw = reinterpret_cast<const uint32_t *>(nd.aux_i32.data() + (size_t) (r * words));
-                        float * dst = nd.aux_f32.data() + (size_t) (r * kv);
-                        for (int64_t j = 0; j < kv; ++j) {
-                            dst[(size_t) j] = ((mw[(size_t) (j >> 5)] >> (j & 31)) & 1u) ? 0.0f : -INFINITY;
-                        }
-                    }
-                    nd.aux_i32.clear();
-                    nd.aux_i32.shrink_to_fit();
-                }
-            } else {
-                const int64_t rows = ggml_nrows(mask);
-                if (kv > 0 && rows > 0 && rows <= imp.max_mask_elems / kv) {
-                    if (mask->type == GGML_TYPE_I32 && mask->ne[0] == (kv + 31) / 32 && capture_tensor_i32(mask, nd.aux_i32)) {
-                        nd.aux_f32.resize((size_t) (rows * kv));
-                        for (int64_t r = 0; r < rows; ++r) {
-                            for (int64_t j = 0; j < kv; ++j) {
-                                const uint32_t bits = (uint32_t) nd.aux_i32[(size_t) (r * mask->ne[0] + j / 32)];
-                                nd.aux_f32[(size_t) (r * kv + j)] = ((bits >> (j % 32)) & 1u) ? 0.0f : -INFINITY;
-                            }
-                        }
-                    } else if (mask->type == GGML_TYPE_I64 && mask->ne[0] == 1 && capture_tensor_i64(mask, nd.aux_i64)) {
-                        nd.aux_f32.assign((size_t) (rows * kv), -INFINITY);
-                        for (int64_t r = 0; r < rows; ++r) {
-                            const int64_t n = std::clamp<int64_t>(nd.aux_i64[(size_t) r], 0, kv);
-                            std::fill_n(nd.aux_f32.data() + r * kv, n, 0.0f);
-                        }
-                    } else if (mask->ne[0] == kv) {
-                        capture_tensor_f32(mask, nd.aux_f32, imp.max_mask_elems);
-                    }
-                }
-            }
-        } else if (nd.op == GGML_OP_SSM_CONV && t->src[1]) {
-            if (ggml_nelements(t->src[1]) <= 8388608LL &&
-                (t->src[1]->type == GGML_TYPE_F32 || t->src[1]->type == GGML_TYPE_F16 || t->src[1]->type == GGML_TYPE_BF16)) {
-                capture_tensor_f32(t->src[1], nd.aux_f32);
-            }
-        }
+        amp_capture_node_aux(nd, t, imp.gpu_tape_active(), imp.tape_cuda_dev, imp.eff_max_mask_elems(),
+                             [&]() { imp.ensure_gpu_pools(); }, &imp.gpu_act_pool);
     }
     imp.cb_d2h_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cb_t0).count();
     return true;
 }
 
-void amp_logit_post_chain_backward(const std::vector<AmpLogitPostOp> & ops, const float * logits, float * g, int64_t n) {
+bool amp_match_logit_softcap_chain(const std::vector<AmpLogitPostOp> & ops, double & s_out, double & c_out) {
+    auto is_pure_scale = [](const AmpLogitPostOp & op) {
+        return !op.is_tanh && op.bias == 0.0f && std::isfinite(op.scale);
+    };
+    // Pattern A (Muse Glimmer/Spark, Grok, DFlash): [scale(s), scale(1/c), tanh, scale(c)]
+    if (ops.size() == 4 && is_pure_scale(ops[0]) && is_pure_scale(ops[1]) &&
+        ops[2].is_tanh && is_pure_scale(ops[3])) {
+        const double s = (double) ops[0].scale;
+        const double inv_c = (double) ops[1].scale;
+        const double c = (double) ops[3].scale;
+        if (c > 0.0 && std::fabs(inv_c * c - 1.0) <= 1e-5) {
+            s_out = s;
+            c_out = c;
+            return true;
+        }
+    }
+    // Pattern B (Gemma3, Mistral Large 4): [scale(1/c), tanh, scale(c)]
+    if (ops.size() == 3 && is_pure_scale(ops[0]) && ops[1].is_tanh && is_pure_scale(ops[2])) {
+        const double inv_c = (double) ops[0].scale;
+        const double c = (double) ops[2].scale;
+        if (c > 0.0 && std::fabs(inv_c * c - 1.0) <= 1e-5) {
+            s_out = 1.0;
+            c_out = c;
+            return true;
+        }
+    }
+    return false;
+}
+
+void amp_logit_post_chain_backward(const std::vector<AmpLogitPostOp> & ops, const float * logits, float * g, int64_t n,
+                                   const float * raw_u) {
     if (ops.empty()) return;
+    double soft_s = 1.0, soft_c = 0.0;
+    if (amp_match_logit_softcap_chain(ops, soft_s, soft_c)) {
+        if (raw_u) {
+            const double ratio = soft_s / soft_c;
+            for (int64_t i = 0; i < n; ++i) {
+                const double z = ratio * (double) raw_u[i];
+                double m = 0.0;
+                if (std::fabs(z) <= 300.0) {
+                    const double sech = 1.0 / std::cosh(z);
+                    m = soft_s * (sech * sech);
+                }
+                g[i] = (float) ((double) g[i] * m);
+            }
+        } else {
+            const double inv_c = 1.0 / soft_c;
+            for (int64_t i = 0; i < n; ++i) {
+                const double yc = std::clamp((double) logits[i] * inv_c, -1.0, 1.0);
+                const double m  = soft_s * (1.0 - yc * yc);
+                g[i] = (float) ((double) g[i] * m);
+            }
+        }
+        return;
+    }
+    if (raw_u) {
+        for (int64_t i = 0; i < n; ++i) {
+            double v = (double) raw_u[i];
+            double m = 1.0;
+            for (size_t k = 0; k < ops.size(); ++k) {
+                const AmpLogitPostOp & op = ops[k];
+                if (op.is_tanh) {
+                    if (std::fabs(v) > 300.0) {
+                        m = 0.0;
+                        v = (v > 0.0) ? 1.0 : -1.0;
+                    } else {
+                        const double sech = 1.0 / std::cosh(v);
+                        m *= sech * sech;
+                        v = std::tanh(v);
+                    }
+                } else {
+                    m *= (double) op.scale;
+                    v = v * (double) op.scale + (double) op.bias;
+                }
+            }
+            g[i] = (float) ((double) g[i] * m);
+        }
+        return;
+    }
     for (int64_t i = 0; i < n; ++i) {
         // walk the chain backwards from the output value, recovering each op's input
         double v = logits[i];
@@ -1885,6 +2589,34 @@ double AmpReverseTape::run_sequence_backward(
     return run_sequence_backward_draws(lctx, toks, n_tok, 1, wrapped, hooks, err_out, prefix_toks, n_prefix);
 }
 
+double AmpReverseTape::run_batch_backward(
+        llama_context * lctx,
+        const llama_token * const * toks_ptrs,
+        int32_t n_tok,
+        int32_t n_seqs,
+        const AmpLogitGradFn & logit_grad_fn,
+        const AmpBackwardHooks & hooks,
+        std::string * err_out,
+        const llama_token * const * prefix_ptrs,
+        int32_t n_prefix) {
+    if (!lctx || !toks_ptrs || n_tok <= 0 || n_seqs <= 0 || !logit_grad_fn || n_prefix < 0) {
+        if (err_out) *err_out = "invalid arguments to run_batch_backward";
+        return -1.0;
+    }
+    for (int32_t b = 0; b < n_seqs; ++b) {
+        if (!toks_ptrs[b] || (n_prefix > 0 && prefix_ptrs && !prefix_ptrs[b])) {
+            if (err_out) *err_out = "null sequence pointer in run_batch_backward";
+            return -1.0;
+        }
+    }
+    AmpMultiLogitGradFn wrapped = [&](int32_t t, int32_t /*draw_idx*/, const float * logits, int32_t n_vocab, float * gz) -> double {
+        return logit_grad_fn(t, logits, n_vocab, gz);
+    };
+    return run_batch_backward_impl(
+        lctx, toks_ptrs, n_tok, n_seqs, 1, wrapped, hooks, err_out,
+        (prefix_ptrs && n_prefix > 0) ? prefix_ptrs : nullptr, n_prefix);
+}
+
 double AmpReverseTape::run_sequence_backward_draws(
         llama_context * lctx,
         const llama_token * toks,
@@ -1895,13 +2627,36 @@ double AmpReverseTape::run_sequence_backward_draws(
         std::string * err_out,
         const llama_token * prefix_toks,
         int32_t n_prefix) {
-    const int32_t eff_draws = std::clamp<int32_t>(n_draws, 1, 8);
-    if (!lctx || !toks || n_tok <= 0 || !logit_grad_fn || n_prefix < 0) {
+    if (!toks) {
         if (err_out) *err_out = "invalid arguments to run_sequence_backward_draws";
         return -1.0;
     }
+    const llama_token * const toks_arr[1] = { toks };
+    const llama_token * const pref_arr[1] = { prefix_toks };
+    return run_batch_backward_impl(
+        lctx, toks_arr, n_tok, 1, n_draws, logit_grad_fn, hooks, err_out,
+        (prefix_toks && n_prefix > 0) ? pref_arr : nullptr, n_prefix);
+}
 
+double AmpReverseTape::run_batch_backward_impl(
+        llama_context * lctx,
+        const llama_token * const * toks_ptrs,
+        int32_t n_tok_per_seq,
+        int32_t n_seqs,
+        int32_t n_draws,
+        const AmpMultiLogitGradFn & logit_grad_fn,
+        const AmpBackwardHooks & hooks,
+        std::string * err_out,
+        const llama_token * const * prefix_ptrs,
+        int32_t n_prefix) {
+    auto * self = this;
     auto & imp = *impl_;
+    const int32_t eff_draws = std::clamp<int32_t>(n_draws, 1, 8);
+    if (!lctx || !toks_ptrs || n_tok_per_seq <= 0 || n_seqs <= 0 || !logit_grad_fn || n_prefix < 0) {
+        if (err_out) *err_out = "invalid arguments to run_sequence_backward_draws";
+        return -1.0;
+    }
+    const int32_t n_tok = n_tok_per_seq * n_seqs;
     const auto seq_t0 = std::chrono::steady_clock::now();
     imp.reset_nodes();
     imp.small_weight_cache.clear();
@@ -1911,6 +2666,22 @@ double AmpReverseTape::run_sequence_backward_draws(
     imp.n_dropped_ops = 0;
     imp.large_cap_used = 0;
     imp.large_cap_warned = false;
+    imp.cf_used_this_seq = false;
+#ifdef GGML_USE_CUDA
+    if (imp.use_cuda) {
+        int dev = -1;
+        if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0) {
+            imp.tape_cuda_dev = dev;
+        } else {
+            (void) cudaGetLastError();
+            imp.tape_cuda_dev = -1;
+        }
+    } else {
+        imp.tape_cuda_dev = -1;
+    }
+#else
+    imp.tape_cuda_dev = -1;
+#endif
     const int32_t cont_base = imp.continue_from; // EXTREV-LONGCAL: -1 = normal (clear memory, positions from 0)
     imp.continue_from = -1;
     imp.skip_lm_head_capture = true;
@@ -1918,6 +2689,34 @@ double AmpReverseTape::run_sequence_backward_draws(
     imp.ms_mulmat_gemm = 0.0;
     imp.ms_hooks = 0.0;
     imp.ms_flash = 0.0;
+    imp.ms_bwd_mm_ctrl = 0.0;
+    imp.ms_bwd_norm = 0.0;
+    imp.ms_bwd_ewise = 0.0;
+    imp.ms_bwd_shape = 0.0;
+    imp.ms_bwd_rope = 0.0;
+    imp.ms_bwd_ssm = 0.0;
+    imp.ms_bwd_gdn = 0.0;
+    imp.ms_bwd_ssm_conv = 0.0;
+    imp.ms_bwd_hc = 0.0;
+    imp.ms_bwd_set_rows_cpy = 0.0;
+    imp.ms_bwd_d2h = 0.0;
+    imp.ms_bwd_h2d = 0.0;
+    imp.ms_bwd_alloc = 0.0;
+    imp.ms_bwd_sync = 0.0;
+    imp.ms_bwd_other = 0.0;
+    imp.cnt_gdn = 0;
+    imp.cnt_ssm_conv = 0;
+    imp.cnt_hc = 0;
+    imp.cnt_set_rows_cpy = 0;
+    imp.cnt_d2h = 0;
+    imp.cnt_h2d = 0;
+    imp.cnt_alloc = 0;
+    imp.cnt_other = 0;
+    imp.bytes_d2h = 0;
+    imp.bytes_h2d = 0;
+    imp.bytes_alloc = 0;
+    imp.bytes_cap_vram = 0;
+    imp.bytes_cap_spill = 0;
     imp.gpu_wcache_hits = 0;
     imp.gpu_direct_hits = 0;
     imp.gpu_flash_hits = 0;
@@ -1926,19 +2725,62 @@ double AmpReverseTape::run_sequence_backward_draws(
     imp.cpu_mmid_deq_fallbacks.store(0, std::memory_order_relaxed);
     imp.cpu_mmid_gemm_fallbacks.store(0, std::memory_order_relaxed);
     imp.act_gpu_hits = 0;
+    imp.act_spill_hits = 0;
     imp.act_host_hits = 0;
     imp.gpu_bwd_ops = 0;
     imp.cpu_bwd_ops = 0;
     imp.gpu_d2h_syncs = 0;
     imp.gpu_h2d_syncs = 0;
+#ifdef GGML_USE_CUDA
+    imp.sync_timers = amp_polish_gpu_sync_timers_enabled();
+#else
+    imp.sync_timers = false;
+#endif
 
-    // Continued calls share one profile per n_tok (bit 31 marker); nodes whose size differs are captured anyway.
-    const int64_t cap_key = (cont_base >= 0) ? (((int64_t) n_tok << 32) | (int64_t) 0x80000000u)
-                                             : (((int64_t) n_tok << 32) | (int64_t) (uint32_t) n_prefix);
+    // Continued calls share one profile per n_tok (bit 31 marker); batched calls encode n_seqs in bits 23..30.
+    const int64_t cap_key = (cont_base >= 0)
+        ? (((int64_t) n_tok << 32) | (int64_t) 0x80000000u)
+        : ((n_seqs == 1)
+            ? (((int64_t) n_tok << 32) | (int64_t) (uint32_t) n_prefix)
+            : (((int64_t) n_tok << 32) | ((int64_t) (n_seqs & 0xFF) << 23) | (int64_t) ((uint32_t) n_prefix & 0x007FFFFFu)));
     auto cpit = imp.cap_profiles.find(cap_key);
     imp.active_cap_prof = (cpit != imp.cap_profiles.end()) ? &cpit->second : nullptr;
+#ifdef AMP_HAVE_TAPE_LIVE
+    {
+        uint32_t ah = amp_tape_live::AMP_HOOK_NONE;
+        if (hooks.on_linear)           ah |= amp_tape_live::AMP_HOOK_LINEAR;
+        if (hooks.on_moe_linear)       ah |= amp_tape_live::AMP_HOOK_MOE_LINEAR;
+        if (hooks.on_input_scale_grad || hooks.on_input_scale_grad_vec) ah |= amp_tape_live::AMP_HOOK_INPUT_SCALE;
+        if (hooks.on_row_scale_grad || hooks.on_moe_row_scale_grad || imp.need_linear_y_fn) ah |= amp_tape_live::AMP_HOOK_ROW_SCALE;
+        if (hooks.on_bias)             ah |= amp_tape_live::AMP_HOOK_BIAS;
+        if (hooks.on_norm_weight || hooks.on_norm_rows || hooks.on_norm_rows_gpu) ah |= amp_tape_live::AMP_HOOK_NORM_WEIGHT;
+        if (!imp.enable_gdn_grad)      ah |= amp_tape_live::AMP_HOOK_DISABLE_GDN_GRAD;
+        if (!imp.need_linear_y_fn && !hooks.on_row_scale_grad && !hooks.on_moe_row_scale_grad) {
+            ah |= amp_tape_live::AMP_HOOK_LINEAR_X_ONLY;
+        }
+        imp.cur_active_hooks = ah;
+        imp.live_miss_retry = false;
+        imp.live_miss_hard_fail = false;
+        imp.any_hook_fired_this_seq = false;
+        // Disable liveness on continued contexts (cont_base >= 0) so a MISS retry cannot corrupt KV/SSM state.
+        const bool live_env_on = (cont_base < 0) && amp_tape_live::is_enabled_from_env_value(std::getenv("AMP_TAPE_LIVENESS"));
+        (void) imp.live_tracker.begin_next_sequence(live_env_on);
+        imp.active_live_plan = nullptr;
+        if (imp.live_tracker.using_liveness(live_env_on)) {
+            auto lpit = imp.live_plans.find(cap_key);
+            if (lpit != imp.live_plans.end() && lpit->second.active_hooks == ah) {
+                imp.active_live_plan = &lpit->second;
+            }
+        }
+    }
+    struct ActiveLivePlanGuard {
+        const Impl::LivePlanEntry * & slot;
+        ~ActiveLivePlanGuard() { slot = nullptr; }
+    } active_plan_guard{imp.active_live_plan};
+#endif
     ++imp.seq_call_count;
-    double ms_fwd = 0.0, ms_logit_lm = 0.0, ms_elem = 0.0;
+    imp.prof_this_seq = imp.profile_first_seq && (imp.seq_call_count <= 4 || imp.seq_call_count == 9);
+    double ms_fwd = 0.0, ms_logit_lm = 0.0, ms_resid = 0.0;
     int gpu_logit_used = 0;
 
     const llama_model * model = llama_get_model(lctx);
@@ -1946,366 +2788,706 @@ double AmpReverseTape::run_sequence_backward_draws(
     const int32_t n_vocab = llama_vocab_n_tokens(vocab);
     imp.n_vocab = n_vocab;
 
-    const int32_t base_pos = (cont_base >= 0) ? cont_base : 0;
-    if (cont_base < 0) {
-        llama_memory_clear(llama_get_memory(lctx), true);
+    double total_loss_sum = 0.0;
+    struct CfActiveGuard {
+        bool & flag;
+        ~CfActiveGuard() { flag = false; }
+    } cf_active_guard{imp.cf_active_for_next};
+    bool cf_fallback_this_call = false;
+    for (int live_attempt = 0; live_attempt < 3; ++live_attempt) {
+        if (live_attempt > 0) {
+            imp.reset_nodes();
+            imp.small_weight_cache.clear();
+            imp.cb_d2h_ms = 0.0;
+            imp.cap_nodes_taken = 0;
+            imp.n_dropped_ops = 0;
+            imp.large_cap_used = 0;
+            imp.large_cap_warned = false;
+            imp.cf_used_this_seq = false;
+#ifdef GGML_USE_CUDA
+    if (imp.use_cuda) {
+        int dev = -1;
+        if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0) {
+            imp.tape_cuda_dev = dev;
+        } else {
+            (void) cudaGetLastError();
+            imp.tape_cuda_dev = -1;
+        }
+    } else {
+        imp.tape_cuda_dev = -1;
     }
-    imp.pos_offset = base_pos;
-    common_batch batch(lctx);
-    if (prefix_toks && n_prefix > 0) {
-        const int32_t pchunk = std::max<int32_t>(1, std::min<int32_t>(n_tok, (int32_t) llama_n_batch(lctx)));
-        imp.recording = false;
-        for (int32_t pos = 0; pos < n_prefix; pos += pchunk) {
-            const int32_t cur = std::min<int32_t>(pchunk, n_prefix - pos);
-            batch.clear();
-            for (int32_t k = 0; k < cur; ++k) {
-                batch.add(prefix_toks[pos + k], base_pos + pos + k, 0, /*output=*/false);
+#else
+    imp.tape_cuda_dev = -1;
+#endif
+            total_loss_sum = 0.0;
+#ifdef AMP_HAVE_TAPE_LIVE
+            if (!cf_fallback_this_call) {
+                imp.live_tracker.begin_retry_full_capture();
+                imp.active_live_plan = nullptr;
             }
-            if (llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
-                if (err_out) *err_out = "prefix prefill failed in reverse tape";
-                return -1.0;
+            imp.live_miss_retry = false;
+#endif
+            imp.active_cap_prof = nullptr;
+        }
+        bool try_copy_free = false;
+#if defined(GGML_USE_CUDA) && defined(AMP_HAVE_TAPE_LIVE)
+        if (!cf_fallback_this_call && imp.copy_free_active() && cont_base < 0 &&
+            imp.cf_disabled_keys.count(cap_key) == 0 &&
+            imp.active_live_plan && !imp.active_live_plan->plan.full_capture_used &&
+            imp.active_live_plan->active_hooks == imp.cur_active_hooks) {
+            try_copy_free = true;
+        }
+#endif
+        if (try_copy_free) {
+            if (!imp.cf_attached || imp.cf_lctx != lctx) {
+                llama_set_eval_callback(lctx, nullptr, nullptr);
+                llama_set_pre_alloc_callback(lctx, AmpReverseTape::pre_alloc_callback, self);
+                imp.cf_attached = true;
+                imp.cf_eval_cleared = true;
+                imp.cf_lctx = lctx;
+                imp.cf_last_gf_ptr = nullptr;
+                imp.cf_last_gf_flagged = false;
+                imp.cf_last_gf_nodes.clear();
+                imp.cf_last_gf_orig_src.clear();
+                imp.cf_last_gf_orig_view_src.clear();
+            }
+            imp.cf_pending_cap_key = cap_key;
+            imp.cf_pending_hooks   = imp.cur_active_hooks;
+            imp.cf_last_safe       = imp.cf_last_gf_flagged && (imp.cf_last_cap_key == cap_key) && !imp.cf_last_gf_nodes.empty();
+        } else {
+            if (imp.cf_attached && imp.cf_lctx == lctx) {
+                llama_set_pre_alloc_callback(lctx, nullptr, nullptr);
+                imp.cf_attached = false;
+                imp.cf_last_gf_ptr = nullptr;
+                imp.cf_last_gf_flagged = false;
+                imp.cf_last_gf_nodes.clear();
+                imp.cf_last_gf_orig_src.clear();
+                imp.cf_last_gf_orig_view_src.clear();
+            }
+            if (imp.cf_eval_cleared && (!imp.cf_lctx || imp.cf_lctx == lctx)) {
+                llama_set_eval_callback(lctx, AmpReverseTape::eval_callback, self);
+                imp.cf_eval_cleared = false;
+                imp.cf_lctx = nullptr;
+            }
+            imp.cf_active_for_next = false;
+        }
+        const bool was_cf_fallback = cf_fallback_this_call;
+        cf_fallback_this_call = false;
+
+        const int32_t base_pos = (cont_base >= 0) ? cont_base : 0;
+        if (cont_base < 0) {
+            llama_memory_clear(llama_get_memory(lctx), true);
+        }
+        imp.pos_offset = base_pos;
+        common_batch batch(lctx);
+        if (prefix_ptrs && n_prefix > 0) {
+            const int32_t max_pchunk = std::max<int32_t>(1, (int32_t) llama_n_batch(lctx) / n_seqs);
+            const int32_t pchunk = std::max<int32_t>(1, std::min<int32_t>(n_tok_per_seq, max_pchunk));
+            imp.recording = false;
+            imp.cf_active_for_next = false;
+            for (int32_t pos = 0; pos < n_prefix; pos += pchunk) {
+                const int32_t cur = std::min<int32_t>(pchunk, n_prefix - pos);
+                batch.clear();
+                for (int32_t b = 0; b < n_seqs; ++b) {
+                    for (int32_t k = 0; k < cur; ++k) {
+                        batch.add(prefix_ptrs[b][pos + k], base_pos + pos + k, b, /*output=*/false);
+                    }
+                }
+                if (llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+                    if (err_out) *err_out = "prefix prefill failed in reverse tape";
+                    return -1.0;
+                }
+            }
+            imp.pos_offset = base_pos + n_prefix;
+        }
+
+        batch.clear();
+        for (int32_t b = 0; b < n_seqs; ++b) {
+            for (int32_t k = 0; k < n_tok_per_seq; ++k) {
+                batch.add(toks_ptrs[b][k], imp.pos_offset + k, b, /*output=*/true);
             }
         }
-        imp.pos_offset = base_pos + n_prefix;
-    }
 
-    batch.clear();
-    for (int32_t k = 0; k < n_tok; ++k) {
-        batch.add(toks[k], imp.pos_offset + k, 0, /*output=*/true);
-    }
-
-    imp.n_tok_cur = n_tok;
-    imp.recording = true;
-    const int rc = llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
-    imp.recording = false;
-    if (rc != 0) {
-        if (err_out) *err_out = "forward pass failed in reverse tape";
-        return -1.0;
-    }
-    llama_synchronize(lctx);
-    imp.used_mask.assign(imp.nodes.size(), 0u);
-    ms_fwd = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - seq_t0).count();
-
-    // Some heads compute a padded row count and retain only the first n_vocab logits.
-    int lm_head_idx = -1;
-    const ggml_tensor * lm_head_w  = nullptr;
-    const ggml_tensor * lm_head_lo = nullptr;   // [HILO] row-split head: lm_head_w is its .hi tier
-    std::vector<int32_t> lm_head_perm;
-    for (int i = (int) imp.nodes.size() - 1; i >= 0; --i) {
-        const auto & nd = imp.nodes[(size_t) i];
-        if (nd.op == GGML_OP_MUL_MAT_HILO && nd.ne[0] >= n_vocab && nd.ne[1] == n_tok) {
-            const ggml_tensor * hi = unwrap_weight_tensor(nd.src[0]);
-            const ggml_tensor * lo = unwrap_weight_tensor(nd.src[1]);
-            if (hi && lo && hi->ne[2] == 1 && hi->ne[3] == 1 && nd.src[3] && capture_tensor_i32(nd.src[3], lm_head_perm) &&
-                (int64_t) lm_head_perm.size() >= hi->ne[1] + lo->ne[1]) {
-                lm_head_idx = i;
-                lm_head_w   = hi;
-                lm_head_lo  = lo;
-                break;
-            }
-        }
-        if (nd.op == GGML_OP_MUL_MAT && nd.ne[0] >= n_vocab && nd.ne[1] == n_tok && nd.src[0] && !nd.src[0]->view_offs) {
-            const ggml_tensor * w = unwrap_weight_tensor(nd.src[0]);
-            if (w && w->ne[1] >= nd.ne[0] && (nd.ne[0] == n_vocab || GraphInspector::canonical_tensor_name(w->name) == "output.weight")) {
-                lm_head_idx = i;
-                lm_head_w   = w;
-                break;
-            }
-        }
-    }
-    if (lm_head_idx < 0 || !lm_head_w) {
-        if (err_out) *err_out = "could not locate lm_head MUL_MAT node in forward tape";
-        return -1.0;
-    }
-
-    // The loss sees the post-processed logits but the streamed head VJP needs a gradient at the raw projection.
-    std::vector<AmpLogitPostOp> post_chain;
-    {
-        const ggml_tensor * cur = imp.nodes[(size_t) lm_head_idx].ptr;
-        for (size_t i = (size_t) lm_head_idx + 1; i < imp.nodes.size(); ++i) {
-            const auto & nd = imp.nodes[i];
-            bool reads_cur = false;
-            for (int s = 0; s < 10; ++s) reads_cur = reads_cur || (nd.src[s] == cur);
-            if (!reads_cur) continue;
-            const bool same_shape = nd.ne[0] == cur->ne[0] && nd.ne[1] * nd.ne[2] * nd.ne[3] == n_tok;
-            if (nd.src[0] == cur && ((same_shape && nd.op == GGML_OP_CONT) ||
-                    (nd.op == GGML_OP_VIEW && nd.view_offs == 0 && nd.ne[0] == n_vocab && nd.ne[1] == n_tok &&
-                     nd.nb[0] == cur->nb[0] && nd.nb[1] == cur->nb[1]))) {
-                cur = nd.ptr;
+        imp.n_tok_cur = n_tok;
+        imp.n_seqs_cur = n_seqs;
+        if (try_copy_free) {
+            imp.recording = false;
+            imp.cf_active_for_next = true;
+            const int rc = llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+            imp.cf_active_for_next = false;
+            if (rc != 0 || !imp.cf_last_safe || imp.cf_last_gf_nodes.empty()) {
+                // Graph failed alloc, mismatched topology, or had an unsafe in-place overwrite:
+                // disable copy-free for this cap_key and retry cleanly via eval_callback.
+                imp.cf_disabled_keys.insert(cap_key);
+                cf_fallback_this_call = true;
+                (void) was_cf_fallback;
                 continue;
             }
-            if (same_shape && nd.src[0] == cur && (nd.op == GGML_OP_MUL || nd.op == GGML_OP_ADD) &&
-                    nd.src[1] && ggml_is_scalar(nd.src[1])) {
-                int64_t shape[4];
-                const auto * scalar = imp.get_val(nd.src[1], shape);
-                if (!scalar || scalar->size() != 1) {
-                    if (err_out) *err_out = "missing scalar in logit post-processing";
-                    return -1.0;
+            llama_synchronize(lctx);
+            const auto cf_bind_t0 = std::chrono::steady_clock::now();
+#if defined(GGML_USE_CUDA) && defined(AMP_HAVE_TAPE_LIVE)
+            const auto & lp = imp.active_live_plan->plan;
+            imp.nodes.resize(imp.cf_last_gf_nodes.size());
+            imp.ptr_to_idx.reserve(imp.cf_last_gf_nodes.size() * 2 + 16);
+            for (size_t i = 0; i < imp.cf_last_gf_nodes.size(); ++i) {
+                ggml_tensor * t = imp.cf_last_gf_nodes[i];
+                TapeNode & nd = imp.nodes[i];
+                nd.ptr = t;
+                nd.op = t->op;
+                nd.type = t->type;
+                nd.name = t->name;
+                std::memcpy(nd.op_params, t->op_params, sizeof(nd.op_params));
+                for (int d = 0; d < 4; ++d) {
+                    nd.ne[d] = t->ne[d];
+                    nd.nb[d] = t->nb[d];
                 }
-                AmpLogitPostOp op;
-                if (nd.op == GGML_OP_MUL) op.scale = scalar->front();
-                else op.bias = scalar->front();
-                post_chain.push_back(op);
-            } else if (same_shape && nd.op == GGML_OP_SCALE && nd.src[0] == cur) {
-                AmpLogitPostOp op;
-                std::memcpy(&op.scale, &nd.op_params[0], sizeof(float));
-                std::memcpy(&op.bias,  &nd.op_params[1], sizeof(float));
-                post_chain.push_back(op);
-            } else if (same_shape && nd.op == GGML_OP_UNARY && nd.src[0] == cur &&
-                       (ggml_unary_op) nd.op_params[0] == GGML_UNARY_OP_TANH) {
-                AmpLogitPostOp op;
-                op.is_tanh = true;
-                post_chain.push_back(op);
-            } else {
-                const std::string msg = std::string("unsupported op ") + ggml_op_name(nd.op) + " between lm_head and logits";
-                if (imp.strict_unhandled) {
-                    if (err_out) *err_out = msg;
-                    return -1.0;
+                for (int s = 0; s < kMaxTapeSrc; ++s) {
+                    nd.src[s] = (i < imp.cf_last_gf_orig_src.size()) ? imp.cf_last_gf_orig_src[i][(size_t) s] : t->src[s];
                 }
-                if (imp.warned_dropped_ops.insert(-1).second) fprintf(stderr, "[amp-tape] WARNING: %s\n", msg.c_str());
-                break;
+                nd.view_src = (i < imp.cf_last_gf_orig_view_src.size()) ? imp.cf_last_gf_orig_view_src[i] : t->view_src;
+                nd.view_offs = t->view_offs;
+                if (!nd.name.empty()) imp.name_to_idx[nd.name] = i;
+                imp.ptr_to_idx[t] = i;
             }
-            cur = nd.ptr;
-        }
-        if (cur->ne[0] != n_vocab) {
-            if (err_out) *err_out = "padded lm_head missing a prefix vocabulary view";
-            return -1.0;
-        }
-        if (!post_chain.empty() && std::getenv("AMP_TAPE_SKIP_POST_CHAIN")) post_chain.clear();
-    }
-    // Optional early-stop index: when target_weights is non-empty, find earliest node referencing any target weight!
-    int min_stop_idx = 0;
-    if (!imp.target_weights.empty()) {
-        int earliest = lm_head_idx;
-        for (int i = 0; i < lm_head_idx; ++i) {
-            const auto & nd = imp.nodes[(size_t) i];
-            if (nd.op == GGML_OP_MUL_MAT || nd.op == GGML_OP_MUL_MAT_ID) {
-                const ggml_tensor * w = unwrap_weight_tensor(nd.src[0]);
-                if (w) {
-                    const std::string wn = GraphInspector::canonical_tensor_name(w->name);
-                    if (imp.target_weights.count(wn)) {
-                        earliest = i;
-                        break;
+            for (size_t i = 0; i < imp.nodes.size(); ++i) {
+                TapeNode & nd = imp.nodes[i];
+                ggml_tensor * t = const_cast<ggml_tensor *>(nd.ptr);
+                const bool need_v = (i < lp.need_val.size() && lp.need_val[i]);
+                const bool need_a = (i < lp.need_aux.size() && lp.need_aux[i]);
+                if (!need_v && !need_a) continue;
+                const int64_t nel = nd.ne[0] * nd.ne[1] * nd.ne[2] * nd.ne[3];
+                if (need_v && nel > 0) {
+                    ++imp.cap_nodes_taken;
+                    ggml_backend_buffer_t tbuf = tensor_backing_buffer(t);
+                    if (t->type == GGML_TYPE_I32) {
+                        capture_tensor_i32(t, nd.val_i32);
+                        if (imp.tape_cuda_dev >= 0) (void) cudaSetDevice(imp.tape_cuda_dev);
+                    } else if (t->type == GGML_TYPE_I64) {
+                        capture_tensor_i64(t, nd.val_i64);
+                        if (imp.tape_cuda_dev >= 0) (void) cudaSetDevice(imp.tape_cuda_dev);
+                    } else if (t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_F16 || t->type == GGML_TYPE_BF16) {
+                        if (t->data && tbuf && !ggml_backend_buffer_is_host(tbuf) &&
+                            amp_ptr_on_cuda_device(t->data, imp.tape_cuda_dev) &&
+                            ggml_is_contiguous(t) && t->nb[0] == ggml_type_size(t->type)) {
+                            // Zero-copy direct bind to gallocr-preserved device tensor on the tape's CUDA device!
+                            nd.has_gpu_val     = true;
+                            nd.gpu_native_ptr  = t->data;
+                            nd.gpu_native_type = t->type;
+                            nd.gpu_val         = (t->type == GGML_TYPE_F32) ? static_cast<float *>(t->data) : nullptr;
+                            nd.gpu_nel         = nel;
+                            ++imp.act_gpu_hits;
+                        } else if (tbuf) {
+                            nd.has_val = capture_tensor_f32(t, nd.val_f32, std::max<int64_t>(nel, imp.base_val_cap));
+                            if (nd.has_val) ++imp.act_host_hits;
+                            if (imp.tape_cuda_dev >= 0) (void) cudaSetDevice(imp.tape_cuda_dev);
+                        }
                     }
                 }
-            }
-        }
-        min_stop_idx = earliest;
-    }
-
-    const int64_t K_embd = lm_head_w->ne[0];
-    std::vector<const float *> logit_ptrs((size_t) n_tok, nullptr);
-    for (int32_t t = 0; t < n_tok; ++t) {
-        logit_ptrs[(size_t) t] = llama_get_logits_ith(lctx, t);
-        if (!logit_ptrs[(size_t) t]) {
-            if (err_out) *err_out = "null logits during reverse tape";
-            return -1.0;
-        }
-    }
-
-    double total_loss_sum = 0.0;
-    ggml_backend_buffer_t lm_buf = tensor_backing_buffer(lm_head_w);
-    (void) lm_buf; // read only in CUDA builds
-    const ggml_tensor * lm_src1 = imp.nodes[(size_t) lm_head_idx].src[lm_head_lo ? 2 : 1];
-
-    for (int32_t draw_idx = 0; draw_idx < eff_draws; ++draw_idx) {
-        const auto lm_t0 = std::chrono::steady_clock::now();
-        std::vector<float> G_embd((size_t) n_tok * (size_t) K_embd, 0.0f);
-        double loss_sum = 0.0;
-
-        const std::string lm_wn = GraphInspector::canonical_tensor_name(lm_head_w->name);
-        const bool want_lm_scale_grad = hooks.on_row_scale_grad && !lm_head_lo && lm_wn != "token_embd.weight" &&
-                                        (imp.target_weights.empty() || imp.target_weights.count(lm_wn) != 0u);
-        std::vector<float> h_lm_scale_grad;
-
-        bool fused_gpu_lm_done = false;
-#ifdef GGML_USE_CUDA
-        if (eff_draws == 1 && lm_head_w->ne[1] == n_vocab && post_chain.empty() && imp.use_cuda && imp.cuda_targets_fn && !lm_head_lo && lm_head_w->data && lm_buf) {
-            AmpReverseTape::CudaLogitTargets ctargets;
-            if (imp.cuda_targets_fn(n_tok, n_vocab, ctargets)) {
-                if (want_lm_scale_grad) h_lm_scale_grad.assign((size_t) n_vocab, 0.0f);
-                fused_gpu_lm_done = amp_yaqa_cuda_logit_grad_and_lm_head(
-                    logit_ptrs.data(), ctargets, (int) lm_head_w->type, lm_head_w->data,
-                    K_embd, G_embd.data(), &loss_sum,
-                    want_lm_scale_grad ? h_lm_scale_grad.data() : nullptr);
-                if (fused_gpu_lm_done) {
-                    gpu_logit_used = 1;
-                    if (want_lm_scale_grad) {
-                        hooks.on_row_scale_grad(lm_wn, lm_head_w, h_lm_scale_grad.data(), n_vocab, K_embd);
-                    }
+                if (need_a) {
+                    amp_capture_node_aux(nd, t, imp.gpu_tape_active(), imp.tape_cuda_dev, imp.eff_max_mask_elems(),
+                                         [&]() { imp.ensure_gpu_pools(); }, &imp.gpu_act_pool);
+                    if (imp.tape_cuda_dev >= 0) (void) cudaSetDevice(imp.tape_cuda_dev);
                 }
             }
-        }
+            if (imp.tape_cuda_dev >= 0) (void) cudaSetDevice(imp.tape_cuda_dev);
+            imp.cf_used_this_seq = true;
 #endif
-
-        if (!fused_gpu_lm_done) {
-            std::vector<float> G_z_all((size_t) n_tok * (size_t) n_vocab);
-            if (imp.parallel_logit_grad && imp.n_threads > 1 && n_tok >= 8) {
-                const int use_t = std::min<int>(imp.n_threads, (int) n_tok);
-                std::vector<double> t_loss((size_t) use_t, 0.0);
-                std::vector<uint8_t> t_ok((size_t) use_t, 1u);
-                std::vector<std::thread> workers;
-                workers.reserve((size_t) use_t);
-                for (int tid = 0; tid < use_t; ++tid) {
-                    const int32_t t0 = (n_tok * tid) / use_t;
-                    const int32_t t1 = (n_tok * (tid + 1)) / use_t;
-                    workers.emplace_back([&, tid, t0, t1, draw_idx]() {
-                        double ls = 0.0;
-                        for (int32_t t = t0; t < t1; ++t) {
-                            const double lt = logit_grad_fn(t, draw_idx, logit_ptrs[(size_t) t], n_vocab,
-                                                            G_z_all.data() + (size_t) t * (size_t) n_vocab);
-                            if (lt < 0.0 || !std::isfinite(lt)) {
-                                t_ok[(size_t) tid] = 0u;
-                                return;
-                            }
-                            ls += lt;
-                        }
-                        t_loss[(size_t) tid] = ls;
-                    });
-                }
-                for (auto & th : workers) th.join();
-                for (int tid = 0; tid < use_t; ++tid) {
-                    if (!t_ok[(size_t) tid]) {
-                        if (err_out) *err_out = "invalid loss/gradient from logit_grad_fn";
-                        return -1.0;
-                    }
-                    loss_sum += t_loss[(size_t) tid];
-                }
-            } else {
-                for (int32_t t = 0; t < n_tok; ++t) {
-                    const double lt = logit_grad_fn(t, draw_idx, logit_ptrs[(size_t) t], n_vocab,
-                                                    G_z_all.data() + (size_t) t * (size_t) n_vocab);
-                    if (lt < 0.0 || !std::isfinite(lt)) {
-                        if (err_out) *err_out = "invalid loss/gradient from logit_grad_fn";
-                        return -1.0;
-                    }
-                    loss_sum += lt;
-                }
-            }
-
-            if (!post_chain.empty()) {
-                parallel_for_range(imp.n_threads, n_tok, 1, [&](int64_t t0, int64_t t1) {
-                    for (int64_t t = t0; t < t1; ++t) {
-                        amp_logit_post_chain_backward(post_chain, logit_ptrs[(size_t) t],
-                                                      G_z_all.data() + (size_t) t * (size_t) n_vocab, n_vocab);
-                    }
-                });
-            }
-
-            // Fire on_linear hook for lm_head when explicitly targeted (e.g. Stage-1 trace-only Fisher sensitivity).
-            if (hooks.on_linear && lm_src1 && !lm_head_lo) {
-                if (imp.target_weights.empty() || imp.target_weights.count(lm_wn) != 0u) {
-                    const float * x_lm_ptr = nullptr;
-                    for (int ni = lm_head_idx - 1; ni >= 0; --ni) {
-                        if (imp.nodes[(size_t) ni].ptr == lm_src1 && imp.nodes[(size_t) ni].has_val &&
-                            imp.nodes[(size_t) ni].val_f32.size() >= (size_t) n_tok * (size_t) K_embd) {
-                            x_lm_ptr = imp.nodes[(size_t) ni].val_f32.data();
-                            break;
-                        }
-                    }
-                    if (x_lm_ptr) {
-                        hooks.on_linear(lm_wn, lm_head_w, x_lm_ptr, nullptr, G_z_all.data(), n_tok, n_vocab, K_embd);
-                    }
-                }
-            }
-            // Accumulate exact multiplicative row-scale gradient for output.weight: g_scale[r] = sum_t g_y[t, r] * y_raw[t, r].
-            // Direct g_logit * logit when post_chain is empty; otherwise exact inverse chain rule when cleanly invertible.
-            if (want_lm_scale_grad) {
-                bool can_compute = true;
-                bool saturated = false;
-                if (!post_chain.empty()) {
-                    for (const auto & op : post_chain) {
-                        if (!op.is_tanh && !(std::fabs(op.scale) > 1e-12f)) {
-                            can_compute = false;
-                            break;
-                        }
-                    }
-                }
-                const int64_t M_lm = lm_head_w->ne[1];
-                std::vector<double> g_acc((size_t) M_lm, 0.0);
-                std::vector<float> y_raw;
-                if (can_compute) {
-                    for (int32_t t = 0; t < n_tok; ++t) {
-                        const float * g_row = G_z_all.data() + (size_t) t * (size_t) n_vocab;
-                        const float * y_row = logit_ptrs[(size_t) t];
-                        if (!post_chain.empty()) {
-                            y_raw.assign(y_row, y_row + n_vocab);
-                            for (int oi = (int) post_chain.size() - 1; oi >= 0; --oi) {
-                                const auto & op = post_chain[(size_t) oi];
-                                if (op.is_tanh) {
-                                    for (int32_t v = 0; v < n_vocab; ++v) {
-                                        const float val = y_raw[(size_t) v];
-                                        if (!(std::fabs(val) < 0.9999f)) { saturated = true; can_compute = false; break; }
-                                        y_raw[(size_t) v] = std::atanh(val);
-                                    }
-                                } else {
-                                    const float inv_s = 1.0f / op.scale;
-                                    for (int32_t v = 0; v < n_vocab; ++v) {
-                                        y_raw[(size_t) v] = (y_raw[(size_t) v] - op.bias) * inv_s;
-                                    }
-                                }
-                                if (!can_compute) break;
-                            }
-                            if (!can_compute) break;
-                            y_row = y_raw.data();
-                        }
-                        for (int32_t v = 0; v < n_vocab; ++v) {
-                            g_acc[(size_t) v] += (double) g_row[v] * (double) y_row[v];
-                        }
-                    }
-                }
-                if (can_compute) {
-                    h_lm_scale_grad.resize((size_t) M_lm);
-                    for (int64_t r = 0; r < M_lm; ++r) h_lm_scale_grad[(size_t) r] = (float) g_acc[(size_t) r];
-                    hooks.on_row_scale_grad(lm_wn, lm_head_w, h_lm_scale_grad.data(), M_lm, K_embd);
-                } else if (imp.warned_dropped_ops.insert(-2).second) {
-                    fprintf(stderr, "[amp-tape] NOTE: skipping %s row-scale gradient (post-chain %s)\n",
-                            lm_wn.c_str(), saturated ? "saturated tanh softcap" : "not cleanly invertible");
-                }
-            }
-            // Stream lm_head backward: G_embd [T, K] += G_z_blk [T, mr] @ W_out_blk [mr, K]
-            constexpr int64_t kVocabBlk = 8192;
-            std::vector<float> W_blk, Gz_blk;
-            if (lm_head_lo && !hilo_mul_mat_bwd_f32(lm_head_w, lm_head_lo, lm_head_perm.data(), n_vocab, 0, G_z_all.data(), n_tok,
-                                                    G_embd.data(), imp.use_cuda, imp.n_threads)) {
-                if (err_out) *err_out = "failed dequantizing HiLo lm_head tiers";
+            imp.cb_d2h_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cf_bind_t0).count();
+        } else {
+            imp.recording = true;
+            const int rc = llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+            imp.recording = false;
+            if (rc != 0) {
+                if (err_out) *err_out = "forward pass failed in reverse tape";
                 return -1.0;
             }
-            for (int64_t v0 = 0; !lm_head_lo && v0 < n_vocab; v0 += kVocabBlk) {   // a HiLo head ran above
-                const int64_t mr = std::min<int64_t>(kVocabBlk, n_vocab - v0);
-                if (!dequantize_weight_rows_f32(lm_head_w, v0, mr, 0, W_blk, imp.n_threads)) {
-                    if (err_out) *err_out = "failed dequantizing lm_head block";
-                    return -1.0;
-                }
-                Gz_blk.resize((size_t) n_tok * (size_t) mr);
-                for (int32_t t = 0; t < n_tok; ++t) {
-                    std::memcpy(Gz_blk.data() + (size_t) t * (size_t) mr,
-                                G_z_all.data() + (size_t) t * (size_t) n_vocab + (size_t) v0,
-                                (size_t) mr * sizeof(float));
-                }
-                bool gpu_ok = false;
-#ifdef GGML_USE_CUDA
-                if (imp.use_cuda) {
-                    gpu_ok = amp_yaqa_cuda_gemm_nn(Gz_blk.data(), n_tok, mr, W_blk.data(), K_embd, G_embd.data(), /*accumulate=*/true);
-                }
-#endif
-                if (!gpu_ok) {
-                    matmul_cpu_nn(Gz_blk.data(), n_tok, mr, W_blk.data(), K_embd, G_embd.data(), /*accumulate=*/true, imp.n_threads);
+            llama_synchronize(lctx);
+        }
+        imp.used_mask.assign(imp.nodes.size(), 0u);
+        ms_fwd = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - seq_t0).count();
+
+        // Some heads compute a padded row count and retain only the first n_vocab logits.
+        int lm_head_idx = -1;
+        const ggml_tensor * lm_head_w  = nullptr;
+        const ggml_tensor * lm_head_lo = nullptr;   // [HILO] row-split head: lm_head_w is its .hi tier
+        std::vector<int32_t> lm_head_perm;
+        for (int i = (int) imp.nodes.size() - 1; i >= 0; --i) {
+            const auto & nd = imp.nodes[(size_t) i];
+            if (nd.op == GGML_OP_MUL_MAT_HILO && nd.ne[0] >= n_vocab && nd.ne[1] == n_tok) {
+                const ggml_tensor * hi = unwrap_weight_tensor(nd.src[0]);
+                const ggml_tensor * lo = unwrap_weight_tensor(nd.src[1]);
+                if (hi && lo && hi->ne[2] == 1 && hi->ne[3] == 1 && nd.src[3] && capture_tensor_i32(nd.src[3], lm_head_perm) &&
+                    (int64_t) lm_head_perm.size() >= hi->ne[1] + lo->ne[1]) {
+                    lm_head_idx = i;
+                    lm_head_w   = hi;
+                    lm_head_lo  = lo;
+                    break;
                 }
             }
-            std::vector<float>().swap(G_z_all);
+            if (nd.op == GGML_OP_MUL_MAT && nd.ne[0] >= n_vocab && nd.ne[1] == n_tok && nd.src[0] && !nd.src[0]->view_offs) {
+                const ggml_tensor * w = unwrap_weight_tensor(nd.src[0]);
+                if (w && w->ne[1] >= nd.ne[0] && (nd.ne[0] == n_vocab || GraphInspector::canonical_tensor_name(w->name) == "output.weight")) {
+                    lm_head_idx = i;
+                    lm_head_w   = w;
+                    break;
+                }
+            }
         }
-        ms_logit_lm += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - lm_t0).count();
-        total_loss_sum += loss_sum;
-
-        std::unordered_map<const ggml_tensor *, std::vector<float>> grads;
-        if (lm_src1) {
-            grads[lm_src1] = std::move(G_embd);
-        }
-        if (!imp.sweep_backward_impl(lm_head_idx - 1, min_stop_idx, grads, hooks, err_out)) {
+        if (lm_head_idx < 0 || !lm_head_w) {
+            if (err_out) *err_out = "could not locate lm_head MUL_MAT node in forward tape";
             return -1.0;
         }
+
+        // The loss sees the post-processed logits but the streamed head VJP needs a gradient at the raw projection.
+        std::vector<AmpLogitPostOp> post_chain;
+        {
+            const ggml_tensor * cur = imp.nodes[(size_t) lm_head_idx].ptr;
+            for (size_t i = (size_t) lm_head_idx + 1; i < imp.nodes.size(); ++i) {
+                const auto & nd = imp.nodes[i];
+                bool reads_cur = false;
+                for (int s = 0; s < kMaxTapeSrc; ++s) reads_cur = reads_cur || (nd.src[s] == cur);
+                if (!reads_cur) continue;
+                const bool same_shape = nd.ne[0] == cur->ne[0] && nd.ne[1] * nd.ne[2] * nd.ne[3] == n_tok;
+                if (nd.src[0] == cur && ((same_shape && nd.op == GGML_OP_CONT) ||
+                        (nd.op == GGML_OP_VIEW && nd.view_offs == 0 && nd.ne[0] == n_vocab && nd.ne[1] == n_tok &&
+                         nd.nb[0] == cur->nb[0] && nd.nb[1] == cur->nb[1]))) {
+                    cur = nd.ptr;
+                    continue;
+                }
+                if (same_shape && nd.src[0] == cur && (nd.op == GGML_OP_MUL || nd.op == GGML_OP_ADD) &&
+                        nd.src[1] && ggml_is_scalar(nd.src[1])) {
+                    int64_t shape[4];
+                    const auto * scalar = imp.get_val(nd.src[1], shape);
+                    if (!scalar || scalar->size() != 1) {
+                        if (err_out) *err_out = "missing scalar in logit post-processing";
+                        return -1.0;
+                    }
+                    AmpLogitPostOp op;
+                    if (nd.op == GGML_OP_MUL) op.scale = scalar->front();
+                    else op.bias = scalar->front();
+                    post_chain.push_back(op);
+                } else if (same_shape && nd.op == GGML_OP_SCALE && nd.src[0] == cur) {
+                    AmpLogitPostOp op;
+                    std::memcpy(&op.scale, &nd.op_params[0], sizeof(float));
+                    std::memcpy(&op.bias,  &nd.op_params[1], sizeof(float));
+                    post_chain.push_back(op);
+                } else if (same_shape && nd.op == GGML_OP_UNARY && nd.src[0] == cur &&
+                           (ggml_unary_op) nd.op_params[0] == GGML_UNARY_OP_TANH) {
+                    AmpLogitPostOp op;
+                    op.is_tanh = true;
+                    post_chain.push_back(op);
+                } else {
+                    const std::string msg = std::string("unsupported op ") + ggml_op_name(nd.op) + " between lm_head and logits";
+                    if (imp.strict_unhandled) {
+                        if (err_out) *err_out = msg;
+                        return -1.0;
+                    }
+                    if (imp.warned_dropped_ops.insert(-1).second) fprintf(stderr, "[amp-tape] WARNING: %s\n", msg.c_str());
+                    break;
+                }
+                cur = nd.ptr;
+            }
+            if (cur->ne[0] != n_vocab) {
+                if (err_out) *err_out = "padded lm_head missing a prefix vocabulary view";
+                return -1.0;
+            }
+            if (!post_chain.empty() && std::getenv("AMP_TAPE_SKIP_POST_CHAIN")) post_chain.clear();
+            imp.model_has_post_chain = post_chain.empty() ? 0 : 1;
+        }
+        // Optional early-stop index: when target_weights is non-empty, find earliest node referencing any target weight!
+        int min_stop_idx = 0;
+        if (!imp.target_weights.empty()) {
+            int earliest = lm_head_idx;
+            for (int i = 0; i < lm_head_idx; ++i) {
+                const auto & nd = imp.nodes[(size_t) i];
+                if (nd.op == GGML_OP_MUL_MAT || nd.op == GGML_OP_MUL_MAT_ID) {
+                    const ggml_tensor * w = unwrap_weight_tensor(nd.src[0]);
+                    if (w) {
+                        const std::string wn = GraphInspector::canonical_tensor_name(w->name);
+                        if (imp.target_weights.count(wn)) {
+                            earliest = i;
+                            break;
+                        }
+                    }
+                }
+            }
+            min_stop_idx = earliest;
+        }
+
+        const int64_t K_embd = lm_head_w->ne[0];
+        std::vector<const float *> logit_ptrs((size_t) n_tok, nullptr);
+        for (int32_t t = 0; t < n_tok; ++t) {
+            logit_ptrs[(size_t) t] = llama_get_logits_ith(lctx, t);
+            if (!logit_ptrs[(size_t) t]) {
+                if (err_out) *err_out = "null logits during reverse tape";
+                return -1.0;
+            }
+        }
+
+        ggml_backend_buffer_t lm_buf = tensor_backing_buffer(lm_head_w);
+        (void) lm_buf; // read only in CUDA builds
+        const ggml_tensor * lm_src1 = imp.nodes[(size_t) lm_head_idx].src[lm_head_lo ? 2 : 1];
+
+#ifdef AMP_HAVE_TAPE_LIVE
+        // Build & cache S5 static capture plan after first full-capture forward pass for this shape.
+        const bool live_env_on = (cont_base < 0) && amp_tape_live::is_enabled_from_env_value(std::getenv("AMP_TAPE_LIVENESS"));
+        if (!imp.active_live_plan && live_attempt == 0 && imp.live_tracker.using_liveness(live_env_on) && !imp.nodes.empty()) {
+            std::vector<amp_tape_live::GraphNodeDesc> descs(imp.nodes.size());
+            for (size_t i = 0; i < imp.nodes.size(); ++i) {
+                const auto & nd = imp.nodes[i];
+                auto & gd = descs[i];
+                gd.op = nd.op;
+                if (nd.op == GGML_OP_UNARY || nd.op == GGML_OP_GLU) {
+                    gd.ctx.op_param0 = nd.op_params[0];
+                    gd.ctx.has_op_param0 = true;
+                }
+                if (nd.op == GGML_OP_GLU) {
+                    gd.ctx.flags |= nd.src[1] ? amp_tape_live::AMP_NODE_GLU_SPLIT : amp_tape_live::AMP_NODE_GLU_FUSED;
+                }
+                // S5 P2 fixes: treat QSA_POOL_UPDATE (src[5]) and SJKVARN_SEAL (0) as in-place writers,
+                // and set AMP_NODE_IS_INPLACE whenever a non-view-alias node carries view_src.
+                if (nd.op == GGML_OP_QSA_POOL_UPDATE) {
+                    gd.ctx.flags |= amp_tape_live::AMP_NODE_IS_INPLACE;
+                    gd.ctx.aliased_src_mask |= amp_tape_live::src_bit(5);
+                } else if (nd.op == GGML_OP_SJKVARN_SEAL) {
+                    gd.ctx.flags |= amp_tape_live::AMP_NODE_IS_INPLACE;
+                } else if (nd.view_src && !amp_tape_live::is_view_alias_op(nd.op)) {
+                    gd.ctx.flags |= amp_tape_live::AMP_NODE_IS_INPLACE;
+                }
+                if (nd.op == GGML_OP_MUL_MAT && nd.src[0] && nd.src[1]) {
+                    const ggml_tensor * w = unwrap_weight_tensor(nd.src[0]);
+                    if (w && imp.is_model_weight(w) && w->ne[2] == 1 && w->ne[3] == 1 &&
+                        nd.src[0]->ne[0] == w->ne[0] && nd.src[0]->ne[1] == w->ne[1]) {
+                        gd.ctx.flags |= amp_tape_live::AMP_NODE_WEIGHT_SRC0;
+                        // Do NOT set AMP_NODE_SKIP_LINEAR_HOOK: want_lin_y in both CPU and GPU MUL_MAT
+                        // paths reads x for every model weight (including MoE routers and non-target layers).
+                    }
+                } else if (nd.op == GGML_OP_MUL_MAT_ID && nd.src[0]) {
+                    const ggml_tensor * w = unwrap_weight_tensor(nd.src[0]);
+                    if (w && imp.is_model_weight(w)) {
+                        gd.ctx.flags |= amp_tape_live::AMP_NODE_WEIGHT_SRC0;
+                    }
+                }
+                for (int s = 0; s < std::min(kMaxTapeSrc, GGML_MAX_SRC); ++s) {
+                    if (nd.src[s]) {
+                        auto sit = imp.ptr_to_idx.find(nd.src[s]);
+                        if (sit != imp.ptr_to_idx.end()) gd.src_idx[s] = (int32_t) sit->second;
+                    }
+                }
+                if (nd.view_src) {
+                    auto vit = imp.ptr_to_idx.find(nd.view_src);
+                    if (vit != imp.ptr_to_idx.end()) gd.view_src_idx = (int32_t) vit->second;
+                }
+            }
+            Impl::LivePlanEntry entry;
+            entry.active_hooks = imp.cur_active_hooks;
+            entry.ops.resize(imp.nodes.size());
+            entry.nels.resize(imp.nodes.size());
+            for (size_t i = 0; i < imp.nodes.size(); ++i) {
+                entry.ops[i]  = imp.nodes[i].op;
+                entry.nels[i] = imp.nodes[i].ne[0] * imp.nodes[i].ne[1] * imp.nodes[i].ne[2] * imp.nodes[i].ne[3];
+            }
+            entry.plan = amp_tape_live::compute_graph_capture_plan(descs, imp.cur_active_hooks, /*force_full_capture=*/false, /*respect_env_kill_switch=*/true);
+            // S5 P2 fix: always include lm_head input in capture plan (and lm_head itself when post_chain is present).
+            if (lm_src1) {
+                auto lsit = imp.ptr_to_idx.find(lm_src1);
+                if (lsit != imp.ptr_to_idx.end() && lsit->second < entry.plan.need_val.size()) {
+                    if (!entry.plan.need_val[lsit->second]) {
+                        entry.plan.need_val[lsit->second] = 1u;
+                        ++entry.plan.n_captured_nodes;
+                    }
+                }
+            }
+            if (!post_chain.empty() && (size_t) lm_head_idx < entry.plan.need_val.size()) {
+                entry.plan.need_val[(size_t) lm_head_idx] = 1u;
+            }
+            imp.live_plans[cap_key] = std::move(entry);
+        }
+
+        // Pre-sweep operand validation under pruned plan (BEFORE any hook fires!).
+        // Nodes exceeding capture cap are NOT liveness misses (rerunning full capture could not capture them).
+        if (imp.active_live_plan && !imp.active_live_plan->plan.full_capture_used) {
+            const auto & lp = imp.active_live_plan->plan;
+            for (size_t i = (size_t) std::max(0, min_stop_idx); i < (size_t) lm_head_idx && i < imp.nodes.size(); ++i) {
+                const auto & nd = imp.nodes[i];
+                if (i < lp.need_val.size() && lp.need_val[i]) {
+                    const int64_t nel = nd.ne[0] * nd.ne[1] * nd.ne[2] * nd.ne[3];
+                    const bool big_y_cap = (nd.op == GGML_OP_MUL_MAT_ID || nd.op == GGML_OP_MUL_MAT) && (bool) imp.need_linear_y_fn;
+                    const int64_t val_cap = big_y_cap ? std::max<int64_t>(67108864LL, imp.base_val_cap) : imp.base_val_cap;
+                    if (nel > val_cap && imp.large_cap_budget == 0) continue;
+                    const bool is_float = (nd.type == GGML_TYPE_F32 || nd.type == GGML_TYPE_F16 || nd.type == GGML_TYPE_BF16);
+                    if (is_float && nel > 0 && !nd.has_gpu_val && !nd.has_spill_val && !nd.has_val) {
+                        const auto act = imp.live_tracker.report_miss(i, nd.op, /*operand=*/-1, nd.name.c_str(), stderr);
+                        if (act == amp_tape_live::MissAction::RetryFullCapture) {
+                            imp.live_miss_retry = true;
+                            break;
+                        }
+                        if (err_out) *err_out = "amp-tape-live hard miss failure";
+                        return -1.0;
+                    }
+                }
+            }
+            if (imp.live_miss_retry) continue;
+        }
+#endif
+
+        // Locate raw pre-post-chain lm_head logits u (captured on device or host when !post_chain.empty()).
+        const auto & lm_nd = imp.nodes[(size_t) lm_head_idx];
+        const int64_t raw_u_stride = lm_nd.ne[0];
+        const float * raw_u_dev_ptr = nullptr;
+        const float * raw_u_host_ptr = nullptr;
+        std::vector<float> raw_u_host_buf;
+        if (!post_chain.empty() && raw_u_stride >= n_vocab) {
+            int64_t un[4] = {};
+            if (imp.gpu_tape_active()) {
+                raw_u_dev_ptr = imp.get_gpu_val(lm_nd.ptr, un);
+                if (raw_u_dev_ptr) {
+                    // Ensure async widen (if F16/BF16) completes before default-stream logit kernel reads raw_u_dev_ptr.
+                    if (!amp_polish_gpu_sync()) {
+                        raw_u_dev_ptr = nullptr;
+                    }
+                }
+            }
+            if (!raw_u_dev_ptr) {
+                const auto * uv = imp.get_val(lm_nd.ptr, un);
+                if (uv && (int64_t) uv->size() >= (int64_t) n_tok * raw_u_stride) {
+                    raw_u_host_ptr = uv->data();
+                }
+            }
+        }
+
+        for (int32_t draw_idx = 0; draw_idx < eff_draws; ++draw_idx) {
+            if (hooks.on_draw_begin) {
+                hooks.on_draw_begin(draw_idx);
+            }
+            const auto lm_t0 = std::chrono::steady_clock::now();
+            std::vector<float> G_embd((size_t) n_tok * (size_t) K_embd, 0.0f);
+            double loss_sum = 0.0;
+
+            const std::string lm_wn = GraphInspector::canonical_tensor_name(lm_head_w->name);
+            const bool want_lm_scale_grad = hooks.on_row_scale_grad && !lm_head_lo && lm_wn != "token_embd.weight" &&
+                                            (imp.target_weights.empty() || imp.target_weights.count(lm_wn) != 0u);
+            std::vector<float> h_lm_scale_grad;
+
+            bool fused_gpu_lm_done = false;
+#ifdef GGML_USE_CUDA
+            if (eff_draws == 1 && lm_head_w->ne[1] == n_vocab && post_chain.size() <= AMP_MAX_LOGIT_POST_OPS && imp.use_cuda && imp.cuda_targets_fn && !lm_head_lo && lm_head_w->data && lm_buf) {
+                AmpReverseTape::CudaLogitTargets ctargets;
+                if (imp.cuda_targets_fn(n_tok, n_vocab, ctargets)) {
+                    if (want_lm_scale_grad) h_lm_scale_grad.assign((size_t) n_vocab, 0.0f);
+                    bool lm_sg_valid = true;
+                    fused_gpu_lm_done = amp_yaqa_cuda_logit_grad_and_lm_head(
+                        logit_ptrs.data(), ctargets, (int) lm_head_w->type, lm_head_w->data,
+                        K_embd, G_embd.data(), &loss_sum,
+                        want_lm_scale_grad ? h_lm_scale_grad.data() : nullptr,
+                        post_chain.empty() ? nullptr : &post_chain,
+                        &lm_sg_valid,
+                        raw_u_dev_ptr, raw_u_host_ptr, raw_u_stride);
+                    if (fused_gpu_lm_done) {
+                        gpu_logit_used = 1;
+                        if (want_lm_scale_grad) {
+                            if (lm_sg_valid) {
+                                imp.any_hook_fired_this_seq = true;
+                                hooks.on_row_scale_grad(lm_wn, lm_head_w, h_lm_scale_grad.data(), n_vocab, K_embd);
+                            } else if (imp.warned_dropped_ops.insert(-2).second) {
+                                fprintf(stderr, "[amp-tape] NOTE: skipping %s row-scale gradient (post-chain saturated tanh softcap or not cleanly invertible)\n",
+                                        lm_wn.c_str());
+                            }
+                        }
+                    }
+                }
+            }
+#endif
+
+            if (!fused_gpu_lm_done) {
+                // Ensure raw_u_host_ptr is available for CPU post_chain backward if we had raw_u on GPU only.
+                if (!post_chain.empty() && !raw_u_host_ptr && raw_u_dev_ptr) {
+                    int64_t un[4] = {};
+                    const auto * uv = imp.get_val(lm_nd.ptr, un);
+                    if (uv && (int64_t) uv->size() >= (int64_t) n_tok * raw_u_stride) {
+                        raw_u_host_ptr = uv->data();
+                    }
+                }
+                std::vector<float> G_z_all((size_t) n_tok * (size_t) n_vocab);
+                if (imp.parallel_logit_grad && imp.n_threads > 1 && n_tok >= 8) {
+                    const int use_t = std::min<int>(imp.n_threads, (int) n_tok);
+                    std::vector<double> t_loss((size_t) use_t, 0.0);
+                    std::vector<uint8_t> t_ok((size_t) use_t, 1u);
+                    std::vector<std::thread> workers;
+                    workers.reserve((size_t) use_t);
+                    for (int tid = 0; tid < use_t; ++tid) {
+                        const int32_t t0 = (n_tok * tid) / use_t;
+                        const int32_t t1 = (n_tok * (tid + 1)) / use_t;
+                        workers.emplace_back([&, tid, t0, t1, draw_idx]() {
+                            double ls = 0.0;
+                            for (int32_t t = t0; t < t1; ++t) {
+                                const double lt = logit_grad_fn(t, draw_idx, logit_ptrs[(size_t) t], n_vocab,
+                                                                G_z_all.data() + (size_t) t * (size_t) n_vocab);
+                                if (lt < 0.0 || !std::isfinite(lt)) {
+                                    t_ok[(size_t) tid] = 0u;
+                                    return;
+                                }
+                                ls += lt;
+                            }
+                            t_loss[(size_t) tid] = ls;
+                        });
+                    }
+                    for (auto & th : workers) th.join();
+                    for (int tid = 0; tid < use_t; ++tid) {
+                        if (!t_ok[(size_t) tid]) {
+                            if (err_out) *err_out = "invalid loss/gradient from logit_grad_fn";
+                            return -1.0;
+                        }
+                        loss_sum += t_loss[(size_t) tid];
+                    }
+                } else {
+                    for (int32_t t = 0; t < n_tok; ++t) {
+                        const double lt = logit_grad_fn(t, draw_idx, logit_ptrs[(size_t) t], n_vocab,
+                                                        G_z_all.data() + (size_t) t * (size_t) n_vocab);
+                        if (lt < 0.0 || !std::isfinite(lt)) {
+                            if (err_out) *err_out = "invalid loss/gradient from logit_grad_fn";
+                            return -1.0;
+                        }
+                        loss_sum += lt;
+                    }
+                }
+
+                if (!post_chain.empty()) {
+                    parallel_for_range(imp.n_threads, n_tok, 1, [&](int64_t t0, int64_t t1) {
+                        for (int64_t t = t0; t < t1; ++t) {
+                            const float * u_row = raw_u_host_ptr ? (raw_u_host_ptr + (size_t) t * (size_t) raw_u_stride) : nullptr;
+                            amp_logit_post_chain_backward(post_chain, logit_ptrs[(size_t) t],
+                                                          G_z_all.data() + (size_t) t * (size_t) n_vocab, n_vocab, u_row);
+                        }
+                    });
+                }
+
+                // Fire on_linear hook for lm_head when explicitly targeted (e.g. Stage-1 trace-only Fisher sensitivity).
+                if (hooks.on_linear && lm_src1 && !lm_head_lo) {
+                    if (imp.target_weights.empty() || imp.target_weights.count(lm_wn) != 0u) {
+                        int64_t xln[4] = {};
+                        const auto * xlv = imp.get_val(lm_src1, xln);
+                        if (xlv && (int64_t) xlv->size() >= (int64_t) n_tok * K_embd) {
+                            imp.any_hook_fired_this_seq = true;
+                            hooks.on_linear(lm_wn, lm_head_w, xlv->data(), nullptr, G_z_all.data(), n_tok, n_vocab, K_embd);
+                        }
+                    }
+                }
+                // Accumulate exact multiplicative row-scale gradient for output.weight: g_scale[r] = sum_t g_y[t, r] * y_raw[t, r].
+                // Uses raw forward logits u directly when available (zero atanh precision loss).
+                if (want_lm_scale_grad) {
+                    bool can_compute = true;
+                    bool saturated = false;
+                    if (!post_chain.empty() && !raw_u_host_ptr) {
+                        for (const auto & op : post_chain) {
+                            if (!op.is_tanh && !(std::fabs(op.scale) > 1e-12f)) {
+                                can_compute = false;
+                                break;
+                            }
+                        }
+                    }
+                    const int64_t M_lm = lm_head_w->ne[1];
+                    std::vector<double> g_acc((size_t) M_lm, 0.0);
+                    std::vector<float> y_raw;
+                    if (can_compute) {
+                        for (int32_t t = 0; t < n_tok; ++t) {
+                            const float * g_row = G_z_all.data() + (size_t) t * (size_t) n_vocab;
+                            const float * y_row = raw_u_host_ptr ? (raw_u_host_ptr + (size_t) t * (size_t) raw_u_stride) : logit_ptrs[(size_t) t];
+                            if (!post_chain.empty() && !raw_u_host_ptr) {
+                                y_raw.assign(y_row, y_row + n_vocab);
+                                for (int oi = (int) post_chain.size() - 1; oi >= 0; --oi) {
+                                    const auto & op = post_chain[(size_t) oi];
+                                    if (op.is_tanh) {
+                                        for (int32_t v = 0; v < n_vocab; ++v) {
+                                            const float val = y_raw[(size_t) v];
+                                            if (!(std::fabs(val) < 0.9999f)) { saturated = true; can_compute = false; break; }
+                                            y_raw[(size_t) v] = std::atanh(val);
+                                        }
+                                    } else {
+                                        const float inv_s = 1.0f / op.scale;
+                                        for (int32_t v = 0; v < n_vocab; ++v) {
+                                            y_raw[(size_t) v] = (y_raw[(size_t) v] - op.bias) * inv_s;
+                                        }
+                                    }
+                                    if (!can_compute) break;
+                                }
+                                if (!can_compute) break;
+                                y_row = y_raw.data();
+                            }
+                            for (int32_t v = 0; v < n_vocab; ++v) {
+                                g_acc[(size_t) v] += (double) g_row[v] * (double) y_row[v];
+                            }
+                        }
+                    }
+                    if (can_compute) {
+                        h_lm_scale_grad.resize((size_t) M_lm);
+                        for (int64_t r = 0; r < M_lm; ++r) h_lm_scale_grad[(size_t) r] = (float) g_acc[(size_t) r];
+                        imp.any_hook_fired_this_seq = true;
+                        hooks.on_row_scale_grad(lm_wn, lm_head_w, h_lm_scale_grad.data(), M_lm, K_embd);
+                    } else if (imp.warned_dropped_ops.insert(-2).second) {
+                        fprintf(stderr, "[amp-tape] NOTE: skipping %s row-scale gradient (post-chain %s)\n",
+                                lm_wn.c_str(), saturated ? "saturated tanh softcap" : "not cleanly invertible");
+                    }
+                }
+                // Stream lm_head backward: G_embd [T, K] += G_z_blk [T, mr] @ W_out_blk [mr, K]
+                constexpr int64_t kVocabBlk = 8192;
+                std::vector<float> W_blk, Gz_blk;
+                if (lm_head_lo && !hilo_mul_mat_bwd_f32(lm_head_w, lm_head_lo, lm_head_perm.data(), n_vocab, 0, G_z_all.data(), n_tok,
+                                                        G_embd.data(), imp.use_cuda, imp.n_threads)) {
+                    if (err_out) *err_out = "failed dequantizing HiLo lm_head tiers";
+                    return -1.0;
+                }
+                for (int64_t v0 = 0; !lm_head_lo && v0 < n_vocab; v0 += kVocabBlk) {   // a HiLo head ran above
+                    const int64_t mr = std::min<int64_t>(kVocabBlk, n_vocab - v0);
+                    if (!dequantize_weight_rows_f32(lm_head_w, v0, mr, 0, W_blk, imp.n_threads)) {
+                        if (err_out) *err_out = "failed dequantizing lm_head block";
+                        return -1.0;
+                    }
+                    Gz_blk.resize((size_t) n_tok * (size_t) mr);
+                    for (int32_t t = 0; t < n_tok; ++t) {
+                        std::memcpy(Gz_blk.data() + (size_t) t * (size_t) mr,
+                                    G_z_all.data() + (size_t) t * (size_t) n_vocab + (size_t) v0,
+                                    (size_t) mr * sizeof(float));
+                    }
+                    bool gpu_ok = false;
+#ifdef GGML_USE_CUDA
+                    if (imp.use_cuda) {
+                        gpu_ok = amp_yaqa_cuda_gemm_nn(Gz_blk.data(), n_tok, mr, W_blk.data(), K_embd, G_embd.data(), /*accumulate=*/true);
+                    }
+#endif
+                    if (!gpu_ok) {
+                        matmul_cpu_nn(Gz_blk.data(), n_tok, mr, W_blk.data(), K_embd, G_embd.data(), /*accumulate=*/true, imp.n_threads);
+                    }
+                }
+                std::vector<float>().swap(G_z_all);
+            }
+            ms_logit_lm += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - lm_t0).count();
+            total_loss_sum += loss_sum;
+
+            std::unordered_map<const ggml_tensor *, std::vector<float>> grads;
+            if (lm_src1) {
+                grads[lm_src1] = std::move(G_embd);
+            }
+            if (!imp.sweep_backward_impl(lm_head_idx - 1, min_stop_idx, grads, hooks, err_out)) {
+#ifdef AMP_HAVE_TAPE_LIVE
+                if (imp.live_miss_retry && !imp.live_miss_hard_fail && !imp.any_hook_fired_this_seq && live_attempt == 0) {
+                    break;
+                }
+                imp.active_live_plan = nullptr;
+#endif
+                return -1.0;
+            }
+        }
+#ifdef AMP_HAVE_TAPE_LIVE
+        if (imp.live_miss_retry && !imp.live_miss_hard_fail && !imp.any_hook_fired_this_seq && live_attempt == 0) {
+            continue;
+        }
+#endif
+        break;
     }
+#ifdef AMP_HAVE_TAPE_LIVE
+    imp.active_live_plan = nullptr;
+#endif
 
     if (!imp.polish_mode && !imp.active_cap_prof && !imp.nodes.empty()) {
         Impl::CaptureProfile prof;
@@ -2320,17 +3502,41 @@ double AmpReverseTape::run_sequence_backward_draws(
     }
 
     const double ms_total = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - seq_t0).count();
-    ms_elem = std::max(0.0, ms_total - ms_fwd - ms_logit_lm - imp.ms_mulmat_deq - imp.ms_mulmat_gemm - imp.ms_hooks - imp.ms_flash);
-    if (imp.profile_first_seq && (imp.seq_call_count <= 4 || imp.seq_call_count == 9)) {
+    const double ms_named_bwd = imp.ms_mulmat_deq + imp.ms_mulmat_gemm + imp.ms_hooks + imp.ms_flash +
+                                imp.ms_bwd_mm_ctrl + imp.ms_bwd_norm + imp.ms_bwd_ewise + imp.ms_bwd_shape +
+                                imp.ms_bwd_rope + imp.ms_bwd_ssm + imp.ms_bwd_gdn + imp.ms_bwd_ssm_conv +
+                                imp.ms_bwd_hc + imp.ms_bwd_set_rows_cpy + imp.ms_bwd_d2h + imp.ms_bwd_h2d +
+                                imp.ms_bwd_alloc + imp.ms_bwd_sync + imp.ms_bwd_other;
+    ms_resid = std::max(0.0, ms_total - ms_fwd - ms_logit_lm - ms_named_bwd);
+    if (imp.prof_this_seq) {
         const double act_mb = imp.gpu_act_pool ? (double) amp_gpu_act_pool_used_bytes(imp.gpu_act_pool) / 1048576.0 : 0.0;
-        printf("[amp-tape-profile] seq=%d (T=%d, pre=%d, draws=%d, cap=%d/%zu, bridged=%d): total=%.0fms | fwd=%.0fms (cb_d2h=%.0fms) | logit+lm=%.0fms (gpu=%d) | "
-               "mm_deq=%.0fms mm_gemm=%.0fms (wcache=%d direct=%d) | hooks=%.0fms | flash=%.0fms (gpu=%d) | elem=%.0fms | "
-               "gpu_tape=%d act=%d/%d (%.0fMiB) bwd=%d/%d d2h=%d h2d=%d\n",
-               imp.seq_call_count, n_tok, n_prefix, eff_draws, imp.cap_nodes_taken, imp.nodes.size(), imp.sched_copies_bridged, ms_total, ms_fwd, imp.cb_d2h_ms,
-               ms_logit_lm, gpu_logit_used, imp.ms_mulmat_deq, imp.ms_mulmat_gemm,
-               imp.gpu_wcache_hits, imp.gpu_direct_hits, imp.ms_hooks, imp.ms_flash, imp.gpu_flash_hits, ms_elem,
-               imp.gpu_tape_active() ? 1 : 0, imp.act_gpu_hits, imp.act_host_hits, act_mb,
-               imp.gpu_bwd_ops, imp.cpu_bwd_ops, imp.gpu_d2h_syncs, imp.gpu_h2d_syncs);
+        const double spill_mb = imp.pinned_spill_pool ? (double) amp_pinned_spill_used_bytes(imp.pinned_spill_pool) / 1048576.0 : 0.0;
+        uint64_t live_miss = 0, live_rerun = 0;
+#ifdef AMP_HAVE_TAPE_LIVE
+        live_miss  = imp.live_tracker.total_misses;
+        live_rerun = imp.live_tracker.total_reruns;
+#endif
+        printf("[amp-tape-profile] seq=%d (T=%d, B=%d, pre=%d, draws=%d, cap=%d/%zu, bridged=%d): total=%.0fms | fwd=%.0fms (cb_d2h=%.0fms) | logit+lm=%.0fms (gpu=%d) | "
+               "mm_deq=%.0fms mm_gemm=%.0fms mm_ctrl=%.0fms (wcache=%d direct=%d) | hooks=%.0fms | flash=%.0fms (gpu=%d) | "
+               "bwd[norm=%.0fms ewise=%.0fms shape=%.0fms rope=%.0fms gdn=%.0fms(%llu) ssm=%.0fms(%llu) hc=%.0fms(%llu) set_rows_cpy=%.0fms(%llu) "
+               "d2h=%.0fms(%llu,%.1fMiB) h2d=%.0fms(%llu,%.1fMiB) alloc=%.0fms(%llu,%.1fMiB) sync=%.0fms other=%.0fms(%llu) resid=%.0fms] | "
+               "gpu_tape=%d copy_free=%d cf_nodes=%d cf_mib=%.0f sync_tmr=%d act=%d/%d/%d (vram=%.0fMiB spill=%.0fMiB) bwd=%d/%d d2h=%d h2d=%d live_miss=%llu live_rerun=%llu\n",
+               imp.seq_call_count, n_tok_per_seq, n_seqs, n_prefix, eff_draws, imp.cap_nodes_taken, imp.nodes.size(), imp.sched_copies_bridged, ms_total, ms_fwd, imp.cb_d2h_ms,
+               ms_logit_lm, gpu_logit_used, imp.ms_mulmat_deq, imp.ms_mulmat_gemm, imp.ms_bwd_mm_ctrl,
+               imp.gpu_wcache_hits, imp.gpu_direct_hits, imp.ms_hooks, imp.ms_flash, imp.gpu_flash_hits,
+               imp.ms_bwd_norm, imp.ms_bwd_ewise, imp.ms_bwd_shape, imp.ms_bwd_rope,
+               imp.ms_bwd_gdn, (unsigned long long) imp.cnt_gdn,
+               imp.ms_bwd_ssm_conv, (unsigned long long) imp.cnt_ssm_conv,
+               imp.ms_bwd_hc, (unsigned long long) imp.cnt_hc,
+               imp.ms_bwd_set_rows_cpy, (unsigned long long) imp.cnt_set_rows_cpy,
+               imp.ms_bwd_d2h, (unsigned long long) imp.cnt_d2h, (double) imp.bytes_d2h / 1048576.0,
+               imp.ms_bwd_h2d, (unsigned long long) imp.cnt_h2d, (double) imp.bytes_h2d / 1048576.0,
+               imp.ms_bwd_alloc, (unsigned long long) imp.cnt_alloc, (double) imp.bytes_alloc / 1048576.0,
+               imp.ms_bwd_sync, imp.ms_bwd_other, (unsigned long long) imp.cnt_other, ms_resid,
+               imp.gpu_tape_active() ? 1 : 0, imp.cf_used_this_seq ? 1 : 0, imp.cf_nodes_flagged, (double) imp.cf_flagged_bytes / 1048576.0,
+               imp.sync_timers ? 1 : 0, imp.act_gpu_hits, imp.act_spill_hits, imp.act_host_hits, act_mb, spill_mb,
+               imp.gpu_bwd_ops, imp.cpu_bwd_ops, imp.gpu_d2h_syncs, imp.gpu_h2d_syncs,
+               (unsigned long long) live_miss, (unsigned long long) live_rerun);
         fflush(stdout);
     }
 
@@ -2360,6 +3566,11 @@ bool AmpReverseTape::eval_cgraph_backward(
     imp.large_cap_used = 0;
     imp.large_cap_warned = false;
     imp.active_cap_prof = nullptr;
+#ifdef AMP_HAVE_TAPE_LIVE
+    imp.live_miss_retry = false;
+    imp.live_miss_hard_fail = false;
+    imp.any_hook_fired_this_seq = false;
+#endif
     imp.skip_lm_head_capture = false;
     imp.n_vocab = 0;
 
@@ -2427,8 +3638,15 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
     struct GpuGradGuard {
         AmpGpuGradPool * pool;
         std::unordered_map<const ggml_tensor *, std::pair<float *, int64_t>> & map;
+        std::unordered_map<const ggml_tensor *, std::pair<float *, int64_t>> & widen_map;
         ~GpuGradGuard() {
             if (!pool) return;
+            for (auto & kv : widen_map) {
+                if (kv.second.first && kv.second.second > 0) {
+                    amp_gpu_grad_pool_release(pool, kv.second.first, (size_t) kv.second.second);
+                }
+            }
+            widen_map.clear();
             for (auto & kv : map) {
                 if (kv.second.first && kv.second.second > 0) {
                     amp_gpu_grad_pool_release(pool, kv.second.first, (size_t) kv.second.second);
@@ -2436,12 +3654,13 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
             }
             map.clear();
         }
-    } gpu_grad_guard{ imp.gpu_grad_pool, gpu_grads };
+    } gpu_grad_guard{ imp.gpu_grad_pool, gpu_grads, imp.sweep_widen_cache };
 
     auto flush_gpu_grad_to_host = [&](const ggml_tensor * p) {
         if (!p || gpu_grads.empty()) return;
         auto it = gpu_grads.find(p);
         if (it == gpu_grads.end()) return;
+        const auto sync_t0 = imp.prof_this_seq ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         float * d_ptr = it->second.first;
         const int64_t gnel = it->second.second;
         gpu_grads.erase(it);
@@ -2458,11 +3677,14 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
             }
             amp_gpu_grad_pool_release(imp.gpu_grad_pool, d_ptr, (size_t) gnel);
         }
+        if (imp.prof_this_seq) {
+            imp.ms_bwd_sync += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - sync_t0).count();
+        }
     };
 
     auto flush_node_srcs_to_host = [&](const TapeNode & nd) {
         if (gpu_grads.empty()) return;
-        for (int s = 0; s < 10; ++s) {
+        for (int s = 0; s < kMaxTapeSrc; ++s) {
             if (nd.src[s]) flush_gpu_grad_to_host(nd.src[s]);
         }
         const ggml_tensor * b = nd.view_src;
@@ -2584,24 +3806,202 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
         return amp_polish_gpu_add_broadcast_acc(d_dst, dst_ne, d_src, src_ne, scale, /*overwrite=*/!already);
     };
 
+    auto bwd_timer_bucket = [&](ggml_op op) -> double * {
+        switch (op) {
+            case GGML_OP_MUL_MAT:
+            case GGML_OP_MUL_MAT_ID:
+            case GGML_OP_MUL_MAT_HILO:
+            case GGML_OP_MUL_MAT_HILO_ID:
+            case GGML_OP_FLASH_ATTN_EXT:
+                return &imp.ms_bwd_mm_ctrl;
+            case GGML_OP_RMS_NORM:
+            case GGML_OP_NORM:
+            case GGML_OP_L2_NORM:
+                return &imp.ms_bwd_norm;
+            case GGML_OP_ADD:
+            case GGML_OP_SUB:
+            case GGML_OP_SCALE:
+            case GGML_OP_MUL:
+            case GGML_OP_DIV:
+            case GGML_OP_UNARY:
+            case GGML_OP_CLAMP:
+            case GGML_OP_SQR:
+            case GGML_OP_SQRT:
+            case GGML_OP_SUM_ROWS:
+            case GGML_OP_MEAN:
+            case GGML_OP_GLU:
+            case GGML_OP_SOFT_MAX:
+            case GGML_OP_TOP_K_MASK:
+            case GGML_OP_FILL:
+                return &imp.ms_bwd_ewise;
+            case GGML_OP_SET_ROWS:
+            case GGML_OP_CPY:
+                ++imp.cnt_set_rows_cpy;
+                return &imp.ms_bwd_set_rows_cpy;
+            case GGML_OP_RESHAPE:
+            case GGML_OP_CONT:
+            case GGML_OP_DUP:
+            case GGML_OP_REPEAT:
+            case GGML_OP_VIEW:
+            case GGML_OP_PERMUTE:
+            case GGML_OP_TRANSPOSE:
+            case GGML_OP_CONCAT:
+            case GGML_OP_PAD:
+            case GGML_OP_GET_ROWS:
+            case GGML_OP_ADD_ID:
+                return &imp.ms_bwd_shape;
+            case GGML_OP_ROPE:
+                return &imp.ms_bwd_rope;
+            case GGML_OP_GATED_DELTA_NET:
+                ++imp.cnt_gdn;
+                return &imp.ms_bwd_gdn;
+            case GGML_OP_SSM_CONV:
+                ++imp.cnt_ssm_conv;
+                return &imp.ms_bwd_ssm_conv;
+            case GGML_OP_DSV4_HC_PRE:
+            case GGML_OP_DSV4_HC_POST:
+            case GGML_OP_DSV4_HC_COMB:
+            case GGML_OP_DSV4_HC_DOWN:
+            case GGML_OP_DSV4_HC_UP:
+                ++imp.cnt_hc;
+                return &imp.ms_bwd_hc;
+            case GGML_OP_DEPTH_MIX:
+            case GGML_OP_QWEN4_ATTN_GATE_MUL:
+                return &imp.ms_bwd_ssm;
+            default:
+                ++imp.cnt_other;
+                return &imp.ms_bwd_other;
+        }
+    };
+    struct NodeTimerGuard {
+        bool enabled;
+        double * bucket;
+        Impl * imp_ptr;
+        std::chrono::steady_clock::time_point t0;
+        double sub_start;
+        NodeTimerGuard(bool en, double * b, Impl * ip)
+            : enabled(en), bucket(b), imp_ptr(ip),
+              t0(en ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}),
+              sub_start(en ? (ip->ms_mulmat_deq + ip->ms_mulmat_gemm + ip->ms_hooks + ip->ms_flash +
+                              ip->ms_bwd_sync + ip->ms_bwd_d2h + ip->ms_bwd_h2d + ip->ms_bwd_alloc) : 0.0) {
+            if (en && ip->sync_timers) ip->sync_if_timer();
+        }
+        ~NodeTimerGuard() {
+            if (!enabled || !bucket) return;
+            if (imp_ptr->sync_timers) imp_ptr->sync_if_timer();
+            const double tot = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            const double sub = (imp_ptr->ms_mulmat_deq + imp_ptr->ms_mulmat_gemm + imp_ptr->ms_hooks + imp_ptr->ms_flash +
+                                imp_ptr->ms_bwd_sync + imp_ptr->ms_bwd_d2h + imp_ptr->ms_bwd_h2d + imp_ptr->ms_bwd_alloc) - sub_start;
+            const double self_ms = tot - sub;
+            if (self_ms > 0.0) *bucket += self_ms;
+        }
+    };
+
     AmpPolishFloatArena elem_arena;
     std::vector<float> W_tmp, G_in_tmp, h_hook_a, h_hook_b;
     for (int idx = start_idx; idx >= min_stop_idx; --idx) {
         drop_recorded = false;
         const auto & nd = imp.nodes[(size_t) idx];
+        NodeTimerGuard _node_timer(imp.prof_this_seq, bwd_timer_bucket(nd.op), &imp);
 
         // Side-effect KV-cache write ops: gradients accumulate on destination buffer (src[2] for SET_ROWS,
         // src[1] or src[1]->view_src for CPY), NOT on nd.ptr! Handle before skipping empty grads[nd.ptr].
         if (nd.op == GGML_OP_SET_ROWS && nd.src[0] && nd.src[1] && nd.src[2]) {
+            if (!nd.aux_i64.empty() && (size_t) idx < imp.used_mask.size()) imp.used_mask[(size_t) idx] |= Impl::CAP_NEED_AUX;
+            const ggml_tensor * b_src = nd.src[0];
+            const ggml_tensor * a_dst = nd.src[2];
+#if defined(GGML_USE_CUDA) && defined(AMP_HAVE_TAPE_MISC)
+            if (gpu_ready && amp::tape_misc::op_enabled(amp::tape_misc::OP_SET_ROWS) &&
+                !ggml_is_quantized(a_dst->type) && nd.src[1]->ne[1] > 0 && nd.src[1]->ne[2] > 0 &&
+                (int64_t) nd.aux_i64.size() == ggml_nelements(nd.src[1])) {
+                // Move direct grad from nd.ptr -> a_dst on GPU first if present.
+                auto dp_it = gpu_grads.find(nd.ptr);
+                if (dp_it != gpu_grads.end() && dp_it->second.first) {
+                    float * d_dp = dp_it->second.first;
+                    const int64_t d_nel = dp_it->second.second;
+                    gpu_grads.erase(dp_it);
+                    accum_gpu_move_or_add(a_dst, a_dst->ne, d_dp, d_nel);
+                }
+                const bool any_gpu_dst = gpu_grads.count(a_dst) || (a_dst->view_src && gpu_grads.count(a_dst->view_src));
+                const bool any_cpu_dst = grads.count(a_dst) || (a_dst->view_src && grads.count(a_dst->view_src));
+                if (!any_gpu_dst && !any_cpu_dst && !grads.count(nd.ptr)) {
+                    continue;
+                }
+                if (any_gpu_dst && !any_cpu_dst && !grads.count(nd.ptr)) {
+                    const int64_t row_w = b_src->ne[0], n_rows = b_src->ne[1];
+                    const int64_t ne2 = b_src->ne[2], ne3 = b_src->ne[3];
+                    const int64_t c1 = nd.src[1]->ne[1], c2 = nd.src[1]->ne[2];
+                    const int64_t b_nel = ggml_nelements(b_src);
+                    const int64_t a_nel = ggml_nelements(a_dst);
+                    const int64_t idx_nel = (int64_t) nd.aux_i64.size();
+                    std::vector<int64_t> dup_scratch;
+                    if (!amp::tape_misc::set_rows_has_duplicates(nd.aux_i64.data(), idx_nel, n_rows, c1, c2, ne2, ne3, a_dst->ne[1], dup_scratch)) {
+                        int64_t * d_idx = static_cast<int64_t *>(amp_gpu_grad_pool_acquire_bytes(imp.gpu_grad_pool, (size_t) idx_nel * sizeof(int64_t)));
+                        float * d_gb = nullptr;
+                        bool alr_gb = false;
+                        float * d_a = nullptr;
+                        float * d_vs = nullptr;
+                        bool ok_prep = (d_idx != nullptr) &&
+                            amp_polish_gpu_copy_h2d_bytes(nd.aux_i64.data(), d_idx, (size_t) idx_nel * sizeof(int64_t)) &&
+                            ensure_dst_on_gpu(b_src, b_nel, /*zero_if_fresh=*/false, d_gb, &alr_gb);
+                        if (ok_prep) {
+                            auto ait = gpu_grads.find(a_dst);
+                            if (ait != gpu_grads.end() && ait->second.second == a_nel) d_a = ait->second.first;
+                            amp::tape_misc::SetRowsViewDesc vdesc{};
+                            const amp::tape_misc::SetRowsViewDesc * vptr = nullptr;
+                            if (a_dst->view_src) {
+                                auto vit = gpu_grads.find(a_dst->view_src);
+                                if (vit != gpu_grads.end() && vit->second.first && vit->second.second > 0) {
+                                    const size_t elem = ggml_element_size(a_dst);
+                                    if (elem > 0 && (a_dst->view_offs % elem) == 0 &&
+                                        (a_dst->nb[1] % elem) == 0 && (a_dst->nb[2] % elem) == 0 && (a_dst->nb[3] % elem) == 0) {
+                                        d_vs = vit->second.first;
+                                        vdesc.d_g_view_src = d_vs;
+                                        vdesc.view_nel     = vit->second.second;
+                                        vdesc.base_off     = (int64_t) (a_dst->view_offs / elem);
+                                        vdesc.nb1          = (int64_t) (a_dst->nb[1] / elem);
+                                        vdesc.nb2          = (int64_t) (a_dst->nb[2] / elem);
+                                        vdesc.nb3          = (int64_t) (a_dst->nb[3] / elem);
+                                        vptr = &vdesc;
+                                    } else {
+                                        ok_prep = false;
+                                    }
+                                }
+                            }
+                            if (ok_prep) {
+                                cudaStream_t st = static_cast<cudaStream_t>(amp_polish_gpu_stream_ptr());
+                                const auto rst = amp::tape_misc::set_rows_bwd_f32(
+                                    nd.aux_i64.data(), d_idx, idx_nel, row_w, n_rows, ne2, ne3, c1, c2, a_dst->ne[1],
+                                    d_a, vptr, d_gb, /*accumulate_src=*/alr_gb, st);
+                                amp_gpu_grad_pool_release_bytes(imp.gpu_grad_pool, d_idx, (size_t) idx_nel * sizeof(int64_t));
+                                if (rst == amp::tape_misc::LaunchStatus::OK) {
+                                    ++imp.gpu_bwd_ops;
+                                    continue;
+                                }
+                                if (rst == amp::tape_misc::LaunchStatus::FAILED_AFTER_WRITE) {
+                                    if (err_out) *err_out = "amp-tape-misc SET_ROWS CUDA failure after partial write";
+                                    return false;
+                                }
+                            } else {
+                                amp_gpu_grad_pool_release_bytes(imp.gpu_grad_pool, d_idx, (size_t) idx_nel * sizeof(int64_t));
+                            }
+                        } else if (d_idx) {
+                            amp_gpu_grad_pool_release_bytes(imp.gpu_grad_pool, d_idx, (size_t) idx_nel * sizeof(int64_t));
+                        }
+                        if (!alr_gb && d_gb) {
+                            gpu_grads.erase(b_src);
+                            amp_gpu_grad_pool_release(imp.gpu_grad_pool, d_gb, (size_t) b_nel);
+                        }
+                    }
+                }
+            }
+#endif
             if (gpu_ready) {
                 flush_gpu_grad_to_host(nd.ptr);
                 flush_gpu_grad_to_host(nd.src[0]);
                 flush_gpu_grad_to_host(nd.src[2]);
                 if (nd.src[2]->view_src) flush_gpu_grad_to_host(nd.src[2]->view_src);
             }
-            if (!nd.aux_i64.empty() && (size_t) idx < imp.used_mask.size()) imp.used_mask[(size_t) idx] |= Impl::CAP_NEED_AUX;
-            const ggml_tensor * b_src = nd.src[0];
-            const ggml_tensor * a_dst = nd.src[2];
             auto direct = grads.find(nd.ptr);
             if (direct != grads.end()) {
                 auto g = std::move(direct->second);
@@ -2868,6 +4268,7 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                                         h_hook_a.resize((size_t) wb0->ne[0]);
                                         if (amp_polish_gpu_copy_d2h(d_gb0, h_hook_a.data(), wb0->ne[0])) {
                                             ++imp.gpu_d2h_syncs;
+                                            imp.any_hook_fired_this_seq = true;
                                             hooks.on_bias(GraphInspector::canonical_tensor_name(wb0->name), wb0, h_hook_a.data(), wb0->ne[0]);
                                         }
                                     }
@@ -2875,6 +4276,7 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                                         h_hook_a.resize((size_t) wb1->ne[0]);
                                         if (amp_polish_gpu_copy_d2h(d_gb1, h_hook_a.data(), wb1->ne[0])) {
                                             ++imp.gpu_d2h_syncs;
+                                            imp.any_hook_fired_this_seq = true;
                                             hooks.on_bias(GraphInspector::canonical_tensor_name(wb1->name), wb1, h_hook_a.data(), wb1->ne[0]);
                                         }
                                     }
@@ -3005,6 +4407,7 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                                             const int64_t nr_hd  = n_rows / nr_tok;
                                             bool gpu_nr_ok = false;
                                             if (hooks.on_norm_rows_gpu) {
+                                                imp.any_hook_fired_this_seq = true;
                                                 gpu_nr_ok = hooks.on_norm_rows_gpu(w1_nm, w1, d_v0, d_go, nr_tok, nr_hd, s0);
                                                 if (gpu_nr_ok) ++imp.gpu_d2h_syncs;
                                             }
@@ -3014,6 +4417,7 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                                                 if (amp_polish_gpu_copy_d2h(d_v0, h_hook_a.data(), nel) &&
                                                     amp_polish_gpu_copy_d2h(d_go, h_hook_b.data(), nel)) {
                                                     imp.gpu_d2h_syncs += 2;
+                                                    imp.any_hook_fired_this_seq = true;
                                                     hooks.on_norm_rows(w1_nm, w1, h_hook_a.data(), h_hook_b.data(), n_rows, s0);
                                                 }
                                             }
@@ -3021,6 +4425,7 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                                             h_hook_a.resize((size_t) s0);
                                             if (amp_polish_gpu_copy_d2h(d_gw, h_hook_a.data(), s0)) {
                                                 ++imp.gpu_d2h_syncs;
+                                                imp.any_hook_fired_this_seq = true;
                                                 hooks.on_norm_weight(w1_nm, w1, h_hook_a.data(), w1->ne[0]);
                                             }
                                         }
@@ -3392,10 +4797,9 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                         if (nd.src[0]) {
                             const int64_t * sne = nd.src[0]->ne;
                             const int64_t snel = sne[0] * sne[1] * sne[2] * sne[3];
-                            const bool use_left_pad = imp.m5_ops || imp.polish_mode;
-                            const int64_t lp[4] = { use_left_pad ? nd.op_params[0] : 0, use_left_pad ? nd.op_params[2] : 0,
-                                                    use_left_pad ? nd.op_params[4] : 0, use_left_pad ? nd.op_params[6] : 0 };
-                            const bool lp_ok = (!use_left_pad || nd.op_params[8] == 0) &&
+                            const int64_t lp[4] = { nd.op_params[0], nd.op_params[2],
+                                                    nd.op_params[4], nd.op_params[6] };
+                            const bool lp_ok = (nd.op_params[8] == 0) &&
                                                lp[0] >= 0 && lp[1] >= 0 && lp[2] >= 0 && lp[3] >= 0 &&
                                                lp[0] + sne[0] <= nd.ne[0] && lp[1] + sne[1] <= nd.ne[1] &&
                                                lp[2] + sne[2] <= nd.ne[2] && lp[3] + sne[3] <= nd.ne[3];
@@ -3482,6 +4886,10 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                         break;
                     }
                     case GGML_OP_FLASH_ATTN_EXT: {
+                        if (nd.aux_gpu_mask_fail_after_write) {
+                            if (err_out) *err_out = "amp-tape-misc mask_unpack CUDA failure after partial write";
+                            return false;
+                        }
                         const ggml_tensor * q = nd.src[0], * k = nd.src[1], * v = nd.src[2];
                         const ggml_tensor * mask = nd.src[3];
                         const bool qsa_hint_only = (nd.src[8] != nullptr) && (mask != nullptr) &&
@@ -3497,7 +4905,8 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                         const bool mask_grad = mask && mask->op != GGML_OP_NONE && !input_cast && !discrete_sel_mask &&
                                 (mask->type == GGML_TYPE_F16 || mask->type == GGML_TYPE_F32 || mask->type == GGML_TYPE_BF16);
                         if (q && k && v && mask && mask_heads == 1 && !mask_grad && !nd.src[4] && !nd.src[5] &&
-                            !nd.src[6] && !nd.src[7] && (!nd.src[8] || qsa_hint_only) && !nd.src[9]) {
+                            !nd.src[6] && !nd.src[7] && (!nd.src[8] || qsa_hint_only) && !nd.src[9] &&
+                            !nd.src[10] && !nd.src[11]) {
                             int64_t qn[4] = {}, kn[4] = {}, vn[4] = {};
                             const float * d_Q = imp.get_gpu_val(q, qn);
                             const float * d_K = imp.get_gpu_val(k, kn);
@@ -3506,9 +4915,19 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                                 qn[0] <= 512 && vn[0] <= 512 && vn[1] == kn[1] && qn[3] == 1 && kn[3] == 1 && vn[3] == 1 &&
                                 nd.ne[0] == vn[0] && nd.ne[1] == qn[2] && nd.ne[2] == qn[1] && nd.ne[3] == 1) {
                                 const int64_t d = qn[0], dv = vn[0], T = qn[1], kv_len = kn[1], n_h = qn[2], n_h_kv = kn[2];
+                                const float * h_mask_ptr = nd.aux_f32.data();
+                                int64_t h_mask_nel = (int64_t) nd.aux_f32.size();
+                                if (h_mask_nel == 0 && nd.aux_gpu_mask_ok && nd.aux_gpu_mask && nd.aux_gpu_mask_nel > 0) {
+                                    h_hook_a.resize((size_t) nd.aux_gpu_mask_nel);
+                                    if (amp_polish_gpu_copy_d2h(nd.aux_gpu_mask, h_hook_a.data(), nd.aux_gpu_mask_nel)) {
+                                        ++imp.gpu_d2h_syncs;
+                                        h_mask_ptr = h_hook_a.data();
+                                        h_mask_nel = nd.aux_gpu_mask_nel;
+                                    }
+                                }
                                 const bool mask_ok = is_kqpos
-                                    ? (kv_len > 0 && (int64_t) nd.aux_f32.size() >= kv_len * T && ((int64_t) nd.aux_f32.size() % kv_len) == 0)
-                                    : (mask->ne[1] >= T && mask->ne[3] == 1 && (int64_t) nd.aux_f32.size() == kv_len * ggml_nrows(mask));
+                                    ? (kv_len > 0 && h_mask_nel >= kv_len * T && (h_mask_nel % kv_len) == 0)
+                                    : (mask->ne[1] >= T && mask->ne[3] == 1 && h_mask_nel == kv_len * ggml_nrows(mask));
                                 if (mask_ok) {
                                     float scale, max_bias, softcap;
                                     std::memcpy(&scale,    &nd.op_params[0], sizeof(float));
@@ -3520,7 +4939,7 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                                     float * d_gv = amp_gpu_grad_pool_acquire_zeroed(imp.gpu_grad_pool, (size_t) nv);
                                     const auto ft0 = std::chrono::steady_clock::now();
                                     if (d_gq && d_gk && d_gv && amp_polish_gpu_flash_attn_bwd(
-                                            d_Q, d_K, d_V, nd.aux_f32.data(), (int64_t) nd.aux_f32.size(),
+                                            d_Q, d_K, d_V, h_mask_ptr, h_mask_nel,
                                             d_go, T, kv_len, n_h, n_h_kv, d, dv, scale, 0,
                                             d_gq, d_gk, d_gv, softcap, max_bias)) {
                                         imp.ms_flash += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ft0).count();
@@ -3550,10 +4969,33 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                             if (nd.ne[0] == M && T > 0 && K > 0 && K == x->ne[0] && T == (x->ne[1] * x->ne[2] * x->ne[3])) {
                                 const std::string wn = GraphInspector::canonical_tensor_name(w->name);
                                 const bool want_lin_y = hooks.on_linear && (!imp.need_linear_y_fn || imp.need_linear_y_fn(wn, w));
-                                const bool want_in_scale = (bool) hooks.on_input_scale_grad;
+                                const bool want_in_scale = (bool) hooks.on_input_scale_grad || (bool) hooks.on_input_scale_grad_vec;
+                                const bool is_seg_scale = !is_whole_row_scale_format(w->type) ||
+                                    (hooks.is_segmented_scale_fn && hooks.is_segmented_scale_fn(wn, w));
+#if defined(GGML_USE_CUDA) && defined(AMP_HAVE_TAPE_MISC)
+                                const bool s3_rowdot_ok = amp::tape_misc::op_enabled(amp::tape_misc::OP_ROWDOT) && !is_seg_scale;
+#else
+                                const bool s3_rowdot_ok = false;
+#endif
+                                const bool can_gpu_lin_y = !want_lin_y ||
+                                    (s3_rowdot_ok && hooks.on_row_scale_grad && imp.need_linear_y_fn &&
+                                     (hooks.prefer_row_scale_grad || !hooks.on_linear));
+                                const bool can_gpu_in_sc = !want_in_scale ||
+                                    (s3_rowdot_ok && hooks.on_input_scale_grad_vec &&
+                                     (hooks.prefer_row_scale_grad || !hooks.on_input_scale_grad));
                                 ggml_backend_buffer_t w_buf = tensor_backing_buffer(w);
                                 const bool w_on_dev = (w_buf && !ggml_backend_buffer_is_host(w_buf));
-                                if (!want_lin_y && !want_in_scale && w->data && w_buf) {
+                                if (can_gpu_lin_y && can_gpu_in_sc && w->data && w_buf) {
+                                    // If whole-row output scale is requested, verify d_y is available before modifying hooks/grads.
+                                    int64_t yn_rs[4] = {}, xn_is[4] = {};
+                                    const float * d_y_rs = (want_lin_y && hooks.on_row_scale_grad) ? imp.get_gpu_val(nd.ptr, yn_rs) : nullptr;
+                                    const float * d_x_is = (want_in_scale && hooks.on_input_scale_grad_vec) ? imp.get_gpu_val(x, xn_is) : nullptr;
+                                    if (want_lin_y && (!d_y_rs || (yn_rs[0] * yn_rs[1] * yn_rs[2] * yn_rs[3]) != T * M)) {
+                                        break;
+                                    }
+                                    if (want_in_scale && (!d_x_is || (xn_is[0] * xn_is[1] * xn_is[2] * xn_is[3]) != T * K)) {
+                                        break;
+                                    }
                                     float * d_gin = amp_gpu_grad_pool_acquire(imp.gpu_grad_pool, (size_t) (T * K));
                                     if (d_gin) {
                                         bool mm_ok = false;
@@ -3565,28 +5007,97 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
 #ifdef GGML_USE_CUDA
                                         else if (w->type == GGML_TYPE_MXFP4 || w->type == GGML_TYPE_S4G64 ||
                                                  ai4_v3_is_slab16_decode_type(w->type) || ggml_is_aitvl(w->type)) {
-                                            // Hybrid fast path for AITVL/slab16/S4G64: bounce only g_out/g_in via pinned staging;
-                                            // keep the rest of the backward graph 100% GPU-resident!
-                                            h_hook_a.resize((size_t) (T * M));
-                                            G_in_tmp.resize((size_t) (T * K));
-                                            if (amp_polish_gpu_copy_d2h(d_go, h_hook_a.data(), T * M)) {
-                                                ++imp.gpu_d2h_syncs;
-                                                bool y_ok = amp_yaqa_cuda_direct_mul_mat_bwd((int) w->type, w->data, h_hook_a.data(), T, M, K, G_in_tmp.data());
-                                                if (!y_ok && imp.row_mul_fn && amp_yaqa_cuda_wcache_has(w)) {
-                                                    y_ok = amp_yaqa_cuda_wcache_mul_mat_bwd(w, h_hook_a.data(), imp.row_mul_fn(wn, M), T, M, K, G_in_tmp.data());
-                                                    if (y_ok) ++imp.gpu_wcache_hits;
-                                                } else if (y_ok) {
-                                                    ++imp.gpu_direct_hits;
-                                                }
-                                                if (y_ok && amp_polish_gpu_copy_h2d(G_in_tmp.data(), d_gin, T * K)) {
-                                                    ++imp.gpu_h2d_syncs;
-                                                    mm_ok = true;
+                                            // Device-pointer direct backward for AITVL/slab16/S4G64/MXFP4 (zero H2D/D2H bounce!)
+                                            mm_ok = amp_yaqa_cuda_direct_mul_mat_bwd_dev(
+                                                (int) w->type, w->data, d_go, T, M, K, d_gin, amp_polish_gpu_stream_ptr());
+                                            if (mm_ok) {
+                                                ++imp.gpu_direct_hits;
+                                            } else {
+                                                // Fallback to host wcache if needed
+                                                h_hook_a.resize((size_t) (T * M));
+                                                G_in_tmp.resize((size_t) (T * K));
+                                                if (amp_polish_gpu_copy_d2h(d_go, h_hook_a.data(), T * M)) {
+                                                    ++imp.gpu_d2h_syncs;
+                                                    bool y_ok = false;
+                                                    if (imp.row_mul_fn && amp_yaqa_cuda_wcache_has(w)) {
+                                                        y_ok = amp_yaqa_cuda_wcache_mul_mat_bwd(w, h_hook_a.data(), imp.row_mul_fn(wn, M), T, M, K, G_in_tmp.data());
+                                                        if (y_ok) ++imp.gpu_wcache_hits;
+                                                    }
+                                                    if (y_ok && amp_polish_gpu_copy_h2d(G_in_tmp.data(), d_gin, T * K)) {
+                                                        ++imp.gpu_h2d_syncs;
+                                                        mm_ok = true;
+                                                    }
                                                 }
                                             }
                                         }
 #endif
                                         if (mm_ok) {
                                             imp.ms_mulmat_gemm += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - gt0).count();
+#if defined(GGML_USE_CUDA) && defined(AMP_HAVE_TAPE_MISC)
+                                            // P1-6 fix: compute & download BOTH row-scale vectors first before firing either hook or committing d_gin!
+                                            cudaStream_t st = static_cast<cudaStream_t>(amp_polish_gpu_stream_ptr());
+                                            std::vector<float> h_rs_vec, h_is_vec;
+                                            bool hook_prep_ok = true;
+                                            if (want_lin_y) {
+                                                float * d_rs = amp_gpu_grad_pool_acquire(imp.gpu_grad_pool, (size_t) M);
+                                                if (!d_rs) {
+                                                    hook_prep_ok = false;
+                                                } else {
+                                                    const auto rst = amp::tape_misc::rowdot_dense_f32_fp64(d_go, d_y_rs, T, M, d_rs, /*accumulate=*/false, st);
+                                                    if (rst == amp::tape_misc::LaunchStatus::FAILED_AFTER_WRITE) {
+                                                        amp_gpu_grad_pool_release(imp.gpu_grad_pool, d_rs, (size_t) M);
+                                                        amp_gpu_grad_pool_release(imp.gpu_grad_pool, d_gin, (size_t) (T * K));
+                                                        if (err_out) *err_out = "amp-tape-misc rowdot_dense CUDA failure after partial write";
+                                                        return false;
+                                                    }
+                                                    h_rs_vec.resize((size_t) M);
+                                                    if (rst != amp::tape_misc::LaunchStatus::OK || !amp_polish_gpu_copy_d2h(d_rs, h_rs_vec.data(), M)) {
+                                                        hook_prep_ok = false;
+                                                    } else {
+                                                        ++imp.gpu_d2h_syncs;
+                                                    }
+                                                    amp_gpu_grad_pool_release(imp.gpu_grad_pool, d_rs, (size_t) M);
+                                                }
+                                            }
+                                            if (hook_prep_ok && want_in_scale) {
+                                                float * d_is = amp_gpu_grad_pool_acquire(imp.gpu_grad_pool, (size_t) K);
+                                                if (!d_is) {
+                                                    hook_prep_ok = false;
+                                                } else {
+                                                    const auto rst = amp::tape_misc::rowdot_dense_f32_fp64(d_gin, d_x_is, T, K, d_is, /*accumulate=*/false, st);
+                                                    if (rst == amp::tape_misc::LaunchStatus::FAILED_AFTER_WRITE) {
+                                                        amp_gpu_grad_pool_release(imp.gpu_grad_pool, d_is, (size_t) K);
+                                                        amp_gpu_grad_pool_release(imp.gpu_grad_pool, d_gin, (size_t) (T * K));
+                                                        if (err_out) *err_out = "amp-tape-misc rowdot_dense(in_scale) CUDA failure after partial write";
+                                                        return false;
+                                                    }
+                                                    h_is_vec.resize((size_t) K);
+                                                    if (rst != amp::tape_misc::LaunchStatus::OK || !amp_polish_gpu_copy_d2h(d_is, h_is_vec.data(), K)) {
+                                                        hook_prep_ok = false;
+                                                    } else {
+                                                        ++imp.gpu_d2h_syncs;
+                                                    }
+                                                    amp_gpu_grad_pool_release(imp.gpu_grad_pool, d_is, (size_t) K);
+                                                }
+                                            }
+                                            if (!hook_prep_ok) {
+                                                amp_gpu_grad_pool_release(imp.gpu_grad_pool, d_gin, (size_t) (T * K));
+                                                break;
+                                            }
+                                            if (want_lin_y) {
+                                                if ((size_t) idx < imp.used_mask.size()) imp.used_mask[(size_t) idx] |= Impl::CAP_NEED_VAL;
+                                                const auto ht0 = std::chrono::steady_clock::now();
+                                                imp.any_hook_fired_this_seq = true;
+                                                hooks.on_row_scale_grad(wn, w, h_rs_vec.data(), M, K);
+                                                imp.ms_hooks += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ht0).count();
+                                            }
+                                            if (want_in_scale) {
+                                                const auto ht0 = std::chrono::steady_clock::now();
+                                                imp.any_hook_fired_this_seq = true;
+                                                hooks.on_input_scale_grad_vec(wn, w, h_is_vec.data(), K);
+                                                imp.ms_hooks += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ht0).count();
+                                            }
+#endif
                                             accum_gpu_move_or_add(x, x->ne, d_gin, T * K);
                                             gpu_handled = true;
                                         } else {
@@ -3605,9 +5116,26 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                         if (w && x && ids && imp.is_model_weight(w)) {
                             const std::string wn = GraphInspector::canonical_tensor_name(w->name);
                             const bool want_moe = hooks.on_moe_linear && (!imp.need_linear_y_fn || imp.need_linear_y_fn(wn, w));
+                            const bool is_seg_scale = !is_whole_row_scale_format(w->type) ||
+                                (hooks.is_segmented_scale_fn && hooks.is_segmented_scale_fn(wn, w));
+#if defined(GGML_USE_CUDA) && defined(AMP_HAVE_TAPE_MISC)
+                            const bool s3_rowdot_ok = amp::tape_misc::op_enabled(amp::tape_misc::OP_ROWDOT) && !is_seg_scale;
+#else
+                            const bool s3_rowdot_ok = false;
+#endif
+                            const bool can_gpu_moe_y = !want_moe ||
+                                (s3_rowdot_ok && hooks.on_moe_row_scale_grad && imp.need_linear_y_fn &&
+                                 (hooks.prefer_row_scale_grad || !hooks.on_moe_linear));
                             ggml_backend_buffer_t w_buf = tensor_backing_buffer(w);
                             const bool w_on_dev = (w_buf && !ggml_backend_buffer_is_host(w_buf));
-                            if (!want_moe && w->data && w_buf && amp_polish_gpu_direct_mm_supported((int) w->type)) {
+                            const bool direct_std = amp_polish_gpu_direct_mm_supported((int) w->type);
+#ifdef GGML_USE_CUDA
+                            const bool direct_yaqa = !direct_std && (w->type == GGML_TYPE_MXFP4 || w->type == GGML_TYPE_S4G64 ||
+                                ai4_v3_is_slab16_decode_type(w->type) || ggml_is_aitvl(w->type));
+#else
+                            const bool direct_yaqa = false;
+#endif
+                            if (can_gpu_moe_y && w->data && w_buf && (direct_std || direct_yaqa)) {
                                 if ((size_t) idx < imp.used_mask.size()) imp.used_mask[(size_t) idx] |= Impl::CAP_NEED_AUX;
                                 auto iit = imp.ptr_to_idx.find(ids);
                                 std::vector<int32_t> fallback_ids;
@@ -3620,38 +5148,140 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                                 if (id_ptr && (int64_t) id_ptr->size() >= top_k * T &&
                                     x->ne[0] == K && x->ne[2] >= T && x->ne[3] == 1 && nd.ne[3] == 1 &&
                                     nd.ne[0] == M && nd.ne[1] == top_k && nd.ne[2] == T && K > 0 && M > 0 && E > 0 && x_ne1 > 0) {
-                                    std::map<int32_t, std::vector<std::pair<int64_t, int64_t>>> by_exp;
-                                    bool ids_ok = true;
-                                    for (int64_t t = 0; t < T && ids_ok; ++t) {
-                                        for (int64_t rk = 0; rk < top_k; ++rk) {
-                                            const int32_t ex = (*id_ptr)[(size_t) (t * top_k + rk)];
-                                            if (ex == -1) continue;
-                                            if (ex < 0 || ex >= E) { ids_ok = false; break; }
-                                            by_exp[ex].push_back({ t, rk });
+                                    int64_t yn_moe[4] = {};
+                                    const float * d_y_moe = want_moe ? imp.get_gpu_val(nd.ptr, yn_moe) : nullptr;
+                                    if (want_moe && (!d_y_moe || (yn_moe[0] * yn_moe[1] * yn_moe[2] * yn_moe[3]) != top_k * T * M)) {
+                                        break;
+                                    }
+                                    std::vector<int32_t> active_exps;
+                                    std::vector<int64_t> exp_offsets, slot_t, slot_rk;
+                                    std::vector<int32_t> exp_offsets_i32, slot_flat_i32;
+                                    bool ids_ok = false;
+#if defined(AMP_HAVE_TAPE_MISC)
+                                    {
+                                        amp::tape_misc::MoeGrouping grp;
+                                        ids_ok = amp::tape_misc::moe_group_counting_sort(
+                                            id_ptr->data(), T, top_k, E, /*skip_all_negative=*/false, grp);
+                                        if (ids_ok) {
+                                            active_exps = std::move(grp.active_exps);
+                                            exp_offsets_i32 = std::move(grp.exp_offsets);
+                                            slot_flat_i32 = std::move(grp.slot_flat);
+                                            exp_offsets.resize(exp_offsets_i32.size());
+                                            for (size_t i = 0; i < exp_offsets_i32.size(); ++i) exp_offsets[i] = exp_offsets_i32[i];
+                                            slot_t.resize(grp.slot_t.size());
+                                            slot_rk.resize(grp.slot_rk.size());
+                                            for (size_t i = 0; i < grp.slot_t.size(); ++i) {
+                                                slot_t[i] = grp.slot_t[i];
+                                                slot_rk[i] = grp.slot_rk[i];
+                                            }
                                         }
                                     }
-                                    if (ids_ok && by_exp.empty()) {
+#else
+                                    {
+                                        std::map<int32_t, std::vector<std::pair<int64_t, int64_t>>> by_exp;
+                                        ids_ok = true;
+                                        for (int64_t t = 0; t < T && ids_ok; ++t) {
+                                            for (int64_t rk = 0; rk < top_k; ++rk) {
+                                                const int32_t ex = (*id_ptr)[(size_t) (t * top_k + rk)];
+                                                if (ex == -1) continue;
+                                                if (ex < 0 || ex >= E) { ids_ok = false; break; }
+                                                by_exp[ex].push_back({ t, rk });
+                                            }
+                                        }
+                                        if (ids_ok) {
+                                            exp_offsets.push_back(0);
+                                            for (const auto & kv : by_exp) {
+                                                active_exps.push_back(kv.first);
+                                                for (const auto & sl : kv.second) { slot_t.push_back(sl.first); slot_rk.push_back(sl.second); }
+                                                exp_offsets.push_back((int64_t) slot_t.size());
+                                            }
+                                        }
+                                    }
+#endif
+                                    if (ids_ok && active_exps.empty()) {
                                         gpu_handled = true;
                                     } else if (ids_ok) {
-                                        std::vector<int32_t> active_exps;
-                                        std::vector<int64_t> exp_offsets, slot_t, slot_rk;
-                                        exp_offsets.push_back(0);
-                                        for (const auto & kv : by_exp) {
-                                            active_exps.push_back(kv.first);
-                                            for (const auto & sl : kv.second) { slot_t.push_back(sl.first); slot_rk.push_back(sl.second); }
-                                            exp_offsets.push_back((int64_t) slot_t.size());
-                                        }
                                         const int64_t total_ns = (int64_t) slot_t.size();
+                                        const int64_t n_act = (int64_t) active_exps.size();
                                         const int64_t x_nel = x->ne[0] * x->ne[1] * x->ne[2] * x->ne[3];
+                                        // P1-5 fix: compute & download MoE row-scale vector BEFORE mutating d_gx!
+                                        std::vector<float> h_moe_rs;
+#if defined(GGML_USE_CUDA) && defined(AMP_HAVE_TAPE_MISC)
+                                        if (want_moe) {
+                                            int32_t * d_eo = static_cast<int32_t *>(amp_gpu_grad_pool_acquire_bytes(imp.gpu_grad_pool, exp_offsets_i32.size() * sizeof(int32_t)));
+                                            int32_t * d_sf = static_cast<int32_t *>(amp_gpu_grad_pool_acquire_bytes(imp.gpu_grad_pool, slot_flat_i32.size() * sizeof(int32_t)));
+                                            float * d_rs   = amp_gpu_grad_pool_acquire(imp.gpu_grad_pool, (size_t) (n_act * M));
+                                            bool moe_rs_ok = false;
+                                            if (d_eo && d_sf && d_rs &&
+                                                amp_polish_gpu_copy_h2d_bytes(exp_offsets_i32.data(), d_eo, exp_offsets_i32.size() * sizeof(int32_t)) &&
+                                                amp_polish_gpu_copy_h2d_bytes(slot_flat_i32.data(), d_sf, slot_flat_i32.size() * sizeof(int32_t))) {
+                                                cudaStream_t st = static_cast<cudaStream_t>(amp_polish_gpu_stream_ptr());
+                                                const auto rst = amp::tape_misc::rowdot_moe_indirect_f32_fp64(
+                                                    d_go, d_y_moe, d_eo, d_sf, n_act, total_ns, T * top_k, M, d_rs, /*accumulate=*/false, st);
+                                                if (rst == amp::tape_misc::LaunchStatus::FAILED_AFTER_WRITE) {
+                                                    amp_gpu_grad_pool_release_bytes(imp.gpu_grad_pool, d_eo, exp_offsets_i32.size() * sizeof(int32_t));
+                                                    amp_gpu_grad_pool_release_bytes(imp.gpu_grad_pool, d_sf, slot_flat_i32.size() * sizeof(int32_t));
+                                                    amp_gpu_grad_pool_release(imp.gpu_grad_pool, d_rs, (size_t) (n_act * M));
+                                                    if (err_out) *err_out = "amp-tape-misc rowdot_moe_indirect CUDA failure after partial write";
+                                                    return false;
+                                                }
+                                                h_moe_rs.resize((size_t) (n_act * M));
+                                                if (rst == amp::tape_misc::LaunchStatus::OK && amp_polish_gpu_copy_d2h(d_rs, h_moe_rs.data(), n_act * M)) {
+                                                    ++imp.gpu_d2h_syncs;
+                                                    moe_rs_ok = true;
+                                                }
+                                            }
+                                            if (d_eo) amp_gpu_grad_pool_release_bytes(imp.gpu_grad_pool, d_eo, exp_offsets_i32.size() * sizeof(int32_t));
+                                            if (d_sf) amp_gpu_grad_pool_release_bytes(imp.gpu_grad_pool, d_sf, slot_flat_i32.size() * sizeof(int32_t));
+                                            if (d_rs) amp_gpu_grad_pool_release(imp.gpu_grad_pool, d_rs, (size_t) (n_act * M));
+                                            if (!moe_rs_ok) {
+                                                // d_gx untouched; safe to fall back cleanly.
+                                                break;
+                                            }
+                                        }
+#endif
                                         float * d_gx = nullptr;
                                         const auto gt0 = std::chrono::steady_clock::now();
-                                        if (ensure_dst_on_gpu(x, x_nel, /*zero_if_fresh=*/true, d_gx) &&
-                                            amp_polish_gpu_direct_mul_mat_id_bwd(
-                                                (int) w->type, w->data, w_on_dev, M, K, E, w->nb[2],
-                                                active_exps.data(), exp_offsets.data(), (int64_t) active_exps.size(),
-                                                slot_t.data(), slot_rk.data(), total_ns, top_k, x_ne1, d_go, d_gx)) {
+                                        bool ok_mmid = false;
+                                        if (ensure_dst_on_gpu(x, x_nel, /*zero_if_fresh=*/true, d_gx)) {
+                                            if (direct_std) {
+                                                ok_mmid = amp_polish_gpu_direct_mul_mat_id_bwd(
+                                                    (int) w->type, w->data, w_on_dev, M, K, E, w->nb[2],
+                                                    active_exps.data(), exp_offsets.data(), n_act,
+                                                    slot_t.data(), slot_rk.data(), total_ns, top_k, x_ne1, d_go, d_gx);
+                                            }
+#ifdef GGML_USE_CUDA
+                                            else if (direct_yaqa) {
+                                                float * d_g_ex = amp_gpu_grad_pool_acquire(imp.gpu_grad_pool, (size_t) (total_ns * M));
+                                                float * d_gin_ex = amp_gpu_grad_pool_acquire(imp.gpu_grad_pool, (size_t) (total_ns * K));
+                                                if (d_g_ex && d_gin_ex &&
+                                                    amp_polish_gpu_moe_gather(d_go, slot_t.data(), slot_rk.data(), total_ns, top_k, M, d_g_ex) &&
+                                                    amp_yaqa_cuda_direct_mul_mat_id_bwd_dev(
+                                                        (int) w->type, w->data, M, K, E, w->nb[2],
+                                                        active_exps.data(), exp_offsets.data(), n_act,
+                                                        d_g_ex, d_gin_ex, amp_polish_gpu_stream_ptr()) &&
+                                                    amp_polish_gpu_moe_scatter_add(d_gin_ex, slot_t.data(), slot_rk.data(), total_ns, x_ne1, K, d_gx)) {
+                                                    ok_mmid = true;
+                                                }
+                                                if (d_g_ex) amp_gpu_grad_pool_release(imp.gpu_grad_pool, d_g_ex, (size_t) (total_ns * M));
+                                                if (d_gin_ex) amp_gpu_grad_pool_release(imp.gpu_grad_pool, d_gin_ex, (size_t) (total_ns * K));
+                                            }
+#endif
+                                        }
+                                        if (ok_mmid) {
                                             imp.ms_mulmat_gemm += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - gt0).count();
                                             ++imp.gpu_direct_hits;
+#if defined(GGML_USE_CUDA) && defined(AMP_HAVE_TAPE_MISC)
+                                            if (want_moe) {
+                                                if ((size_t) idx < imp.used_mask.size()) imp.used_mask[(size_t) idx] |= Impl::CAP_NEED_VAL;
+                                                const auto ht0 = std::chrono::steady_clock::now();
+                                                imp.any_hook_fired_this_seq = true;
+                                                for (int64_t ai = 0; ai < n_act; ++ai) {
+                                                    hooks.on_moe_row_scale_grad(wn, w, active_exps[(size_t) ai], h_moe_rs.data() + (size_t) ai * (size_t) M, M, K);
+                                                }
+                                                imp.ms_hooks += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ht0).count();
+                                            }
+#endif
                                             gpu_handled = true;
                                         }
                                     }
@@ -3660,6 +5290,620 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                         }
                         break;
                     }
+#if defined(GGML_USE_CUDA) && defined(AMP_HAVE_TAPE_MISC)
+                    case GGML_OP_DIV: {
+                        // P1-4 fix: reduce BOTH sides into private buffers before committing either into gpu_grads!
+                        if (amp::tape_misc::op_enabled(amp::tape_misc::OP_DIV) && nd.src[0] && nd.src[1]) {
+                            int64_t n0[4] = {}, n1[4] = {};
+                            const float * d_v0 = imp.get_gpu_val(nd.src[0], n0);
+                            const float * d_v1 = imp.get_gpu_val(nd.src[1], n1);
+                            if (d_v0 && d_v1) {
+                                const int64_t s0_nel = ggml_nelements(nd.src[0]);
+                                const int64_t s1_nel = ggml_nelements(nd.src[1]);
+                                float * d_g0_full = amp_gpu_grad_pool_acquire(imp.gpu_grad_pool, (size_t) nel);
+                                float * d_g1_full = amp_gpu_grad_pool_acquire(imp.gpu_grad_pool, (size_t) nel);
+                                float * d_g0_red  = (s0_nel == nel) ? nullptr : amp_gpu_grad_pool_acquire(imp.gpu_grad_pool, (size_t) s0_nel);
+                                float * d_g1_red  = (s1_nel == nel) ? nullptr : amp_gpu_grad_pool_acquire(imp.gpu_grad_pool, (size_t) s1_nel);
+                                const bool alloc_ok = d_g0_full && d_g1_full &&
+                                    (s0_nel == nel || d_g0_red) && (s1_nel == nel || d_g1_red);
+                                if (alloc_ok) {
+                                    cudaStream_t st = static_cast<cudaStream_t>(amp_polish_gpu_stream_ptr());
+                                    const auto dst = amp::tape_misc::div_bwd_f32(
+                                        d_v0, n0, d_v1, n1, d_go, nd.ne, d_g0_full, d_g1_full, /*accumulate=*/false, st);
+                                    if (dst == amp::tape_misc::LaunchStatus::FAILED_AFTER_WRITE) {
+                                        amp_gpu_grad_pool_release(imp.gpu_grad_pool, d_g0_full, (size_t) nel);
+                                        amp_gpu_grad_pool_release(imp.gpu_grad_pool, d_g1_full, (size_t) nel);
+                                        if (d_g0_red) amp_gpu_grad_pool_release(imp.gpu_grad_pool, d_g0_red, (size_t) s0_nel);
+                                        if (d_g1_red) amp_gpu_grad_pool_release(imp.gpu_grad_pool, d_g1_red, (size_t) s1_nel);
+                                        if (err_out) *err_out = "amp-tape-misc DIV CUDA failure after partial write";
+                                        return false;
+                                    }
+                                    if (dst == amp::tape_misc::LaunchStatus::OK) {
+                                        bool ok_red = true;
+                                        if (s0_nel != nel) {
+                                            const auto rst = amp::tape_misc::broadcast_reduce_add_f32(
+                                                d_g0_full, nd.ne, d_g0_red, nd.src[0]->ne, 1.0f, /*accumulate=*/false, st);
+                                            if (rst == amp::tape_misc::LaunchStatus::FAILED_AFTER_WRITE) {
+                                                amp_gpu_grad_pool_release(imp.gpu_grad_pool, d_g0_full, (size_t) nel);
+                                                amp_gpu_grad_pool_release(imp.gpu_grad_pool, d_g1_full, (size_t) nel);
+                                                amp_gpu_grad_pool_release(imp.gpu_grad_pool, d_g0_red, (size_t) s0_nel);
+                                                if (d_g1_red) amp_gpu_grad_pool_release(imp.gpu_grad_pool, d_g1_red, (size_t) s1_nel);
+                                                if (err_out) *err_out = "amp-tape-misc broadcast_reduce(DIV g0) CUDA failure after partial write";
+                                                return false;
+                                            }
+                                            ok_red = (rst == amp::tape_misc::LaunchStatus::OK);
+                                        }
+                                        if (ok_red && s1_nel != nel) {
+                                            const auto rst = amp::tape_misc::broadcast_reduce_add_f32(
+                                                d_g1_full, nd.ne, d_g1_red, nd.src[1]->ne, 1.0f, /*accumulate=*/false, st);
+                                            if (rst == amp::tape_misc::LaunchStatus::FAILED_AFTER_WRITE) {
+                                                amp_gpu_grad_pool_release(imp.gpu_grad_pool, d_g0_full, (size_t) nel);
+                                                amp_gpu_grad_pool_release(imp.gpu_grad_pool, d_g1_full, (size_t) nel);
+                                                if (d_g0_red) amp_gpu_grad_pool_release(imp.gpu_grad_pool, d_g0_red, (size_t) s0_nel);
+                                                amp_gpu_grad_pool_release(imp.gpu_grad_pool, d_g1_red, (size_t) s1_nel);
+                                                if (err_out) *err_out = "amp-tape-misc broadcast_reduce(DIV g1) CUDA failure after partial write";
+                                                return false;
+                                            }
+                                            ok_red = (rst == amp::tape_misc::LaunchStatus::OK);
+                                        }
+                                        if (ok_red) {
+                                            float * c0 = (s0_nel == nel) ? d_g0_full : d_g0_red;
+                                            float * c1 = (s1_nel == nel) ? d_g1_full : d_g1_red;
+                                            if (s0_nel == nel) d_g0_full = nullptr; else d_g0_red = nullptr;
+                                            if (s1_nel == nel) d_g1_full = nullptr; else d_g1_red = nullptr;
+                                            accum_gpu_move_or_add(nd.src[0], nd.src[0]->ne, c0, s0_nel);
+                                            accum_gpu_move_or_add(nd.src[1], nd.src[1]->ne, c1, s1_nel);
+                                            gpu_handled = true;
+                                        }
+                                    }
+                                }
+                                if (d_g0_full) amp_gpu_grad_pool_release(imp.gpu_grad_pool, d_g0_full, (size_t) nel);
+                                if (d_g1_full) amp_gpu_grad_pool_release(imp.gpu_grad_pool, d_g1_full, (size_t) nel);
+                                if (d_g0_red)  amp_gpu_grad_pool_release(imp.gpu_grad_pool, d_g0_red, (size_t) s0_nel);
+                                if (d_g1_red)  amp_gpu_grad_pool_release(imp.gpu_grad_pool, d_g1_red, (size_t) s1_nel);
+                            }
+                        }
+                        break;
+                    }
+                    case GGML_OP_DEPTH_MIX: {
+                        if (amp::tape_misc::op_enabled(amp::tape_misc::OP_DEPTH_MIX) && nd.src[0] && nd.src[1]) {
+                            int64_t cn[4] = {}, qn[4] = {}, sn[4] = {};
+                            const float * d_cur = imp.get_gpu_val(nd.src[0], cn);
+                            const float * d_q   = imp.get_gpu_val(nd.src[1], qn);
+                            const float * d_stk = nd.src[2] ? imp.get_gpu_val(nd.src[2], sn) : nullptr;
+                            if (d_cur && d_q && (!nd.src[2] || d_stk)) {
+                                float eps = 0.0f, scale = 1.0f;
+                                std::memcpy(&eps,   &nd.op_params[0], sizeof(float));
+                                std::memcpy(&scale, &nd.op_params[1], sizeof(float));
+                                const int64_t n = cn[0], T = cn[1], nq = qn[1], k = nd.src[2] ? sn[1] : 0;
+                                const int64_t c_nel = n * T, q_nel = n * nq, s_nel = k * n * T;
+                                const bool want_gq = !imp.is_model_weight(nd.src[1]);
+                                float * d_gc = amp_gpu_grad_pool_acquire(imp.gpu_grad_pool, (size_t) c_nel);
+                                float * d_gq = want_gq ? amp_gpu_grad_pool_acquire(imp.gpu_grad_pool, (size_t) q_nel) : nullptr;
+                                float * d_gs = (s_nel > 0) ? amp_gpu_grad_pool_acquire(imp.gpu_grad_pool, (size_t) s_nel) : nullptr;
+                                if (d_gc && (!want_gq || d_gq) && (s_nel == 0 || d_gs)) {
+                                    cudaStream_t st = static_cast<cudaStream_t>(amp_polish_gpu_stream_ptr());
+                                    const auto dst = amp::tape_misc::depth_mix_bwd_f32(
+                                        d_cur, d_q, d_stk, d_go, n, T, nq, k, eps, scale,
+                                        d_gc, d_gq, d_gs, nullptr, false, false, false, st);
+                                    if (dst == amp::tape_misc::LaunchStatus::FAILED_AFTER_WRITE) {
+                                        amp_gpu_grad_pool_release(imp.gpu_grad_pool, d_gc, (size_t) c_nel);
+                                        if (d_gq) amp_gpu_grad_pool_release(imp.gpu_grad_pool, d_gq, (size_t) q_nel);
+                                        if (d_gs) amp_gpu_grad_pool_release(imp.gpu_grad_pool, d_gs, (size_t) s_nel);
+                                        if (err_out) *err_out = "amp-tape-misc DEPTH_MIX CUDA failure after partial write";
+                                        return false;
+                                    }
+                                    if (dst == amp::tape_misc::LaunchStatus::OK) {
+                                        accum_gpu_move_or_add(nd.src[0], cn, d_gc, c_nel); d_gc = nullptr;
+                                        if (d_gs) { accum_gpu_move_or_add(nd.src[2], sn, d_gs, s_nel); d_gs = nullptr; }
+                                        if (d_gq) { accum_gpu_move_or_add(nd.src[1], qn, d_gq, q_nel); d_gq = nullptr; }
+                                        gpu_handled = true;
+                                    }
+                                }
+                                if (d_gc) amp_gpu_grad_pool_release(imp.gpu_grad_pool, d_gc, (size_t) c_nel);
+                                if (d_gq) amp_gpu_grad_pool_release(imp.gpu_grad_pool, d_gq, (size_t) q_nel);
+                                if (d_gs) amp_gpu_grad_pool_release(imp.gpu_grad_pool, d_gs, (size_t) s_nel);
+                            }
+                        }
+                        break;
+                    }
+                    case GGML_OP_QWEN4_ATTN_GATE_MUL: {
+                        if (amp::tape_misc::op_enabled(amp::tape_misc::OP_QWEN4_GATE) && nd.src[0] && nd.src[1]) {
+                            int64_t cn[4] = {}, qfn[4] = {};
+                            const float * d_cur = imp.get_gpu_val(nd.src[0], cn);
+                            const float * d_qf  = imp.get_gpu_val(nd.src[1], qfn);
+                            const int64_t hd = (int64_t) nd.op_params[0];
+                            if (d_cur && d_qf && hd > 0 && (nel % hd) == 0 &&
+                                (cn[0]*cn[1]*cn[2]*cn[3]) == nel && (qfn[0]*qfn[1]*qfn[2]*qfn[3]) == 2 * nel) {
+                                float * d_gc  = amp_gpu_grad_pool_acquire(imp.gpu_grad_pool, (size_t) nel);
+                                float * d_gqf = amp_gpu_grad_pool_acquire(imp.gpu_grad_pool, (size_t) (2 * nel));
+                                if (d_gc && d_gqf) {
+                                    cudaStream_t st = static_cast<cudaStream_t>(amp_polish_gpu_stream_ptr());
+                                    const auto dst = amp::tape_misc::qwen4_attn_gate_mul_bwd_f32(
+                                        d_cur, d_qf, d_go, nel, hd, d_gc, d_gqf, /*accumulate=*/false, st);
+                                    if (dst == amp::tape_misc::LaunchStatus::FAILED_AFTER_WRITE) {
+                                        amp_gpu_grad_pool_release(imp.gpu_grad_pool, d_gc, (size_t) nel);
+                                        amp_gpu_grad_pool_release(imp.gpu_grad_pool, d_gqf, (size_t) (2 * nel));
+                                        if (err_out) *err_out = "amp-tape-misc QWEN4_ATTN_GATE_MUL CUDA failure after partial write";
+                                        return false;
+                                    }
+                                    if (dst == amp::tape_misc::LaunchStatus::OK) {
+                                        accum_gpu_move_or_add(nd.src[0], nd.src[0]->ne, d_gc, nel); d_gc = nullptr;
+                                        accum_gpu_move_or_add(nd.src[1], nd.src[1]->ne, d_gqf, 2 * nel); d_gqf = nullptr;
+                                        gpu_handled = true;
+                                    }
+                                }
+                                if (d_gc) amp_gpu_grad_pool_release(imp.gpu_grad_pool, d_gc, (size_t) nel);
+                                if (d_gqf) amp_gpu_grad_pool_release(imp.gpu_grad_pool, d_gqf, (size_t) (2 * nel));
+                            }
+                        }
+                        break;
+                    }
+                    case GGML_OP_MUL_MAT_HILO: {
+                        if (amp::tape_misc::op_enabled(amp::tape_misc::OP_HILO)) {
+                            const ggml_tensor * w_hi = unwrap_weight_tensor(nd.src[0]);
+                            const ggml_tensor * w_lo = unwrap_weight_tensor(nd.src[1]);
+                            const ggml_tensor * x    = nd.src[2];
+                            auto to_hilo_dt = [](ggml_type t, amp::tape_misc::HiloDtype & out) -> bool {
+                                if (t == GGML_TYPE_F32)  { out = amp::tape_misc::HiloDtype::F32;  return true; }
+                                if (t == GGML_TYPE_F16)  { out = amp::tape_misc::HiloDtype::F16;  return true; }
+                                if (t == GGML_TYPE_BF16) { out = amp::tape_misc::HiloDtype::BF16; return true; }
+                                return false;
+                            };
+                            amp::tape_misc::HiloDtype dt_hi, dt_lo;
+                            std::vector<int32_t> perm;
+                            if (w_hi && w_lo && x && nd.src[3] && w_hi->ne[2] == 1 && w_hi->ne[3] == 1 &&
+                                w_hi->data && w_lo->data &&
+                                !ggml_backend_buffer_is_host(tensor_backing_buffer(w_hi)) &&
+                                !ggml_backend_buffer_is_host(tensor_backing_buffer(w_lo)) &&
+                                to_hilo_dt(w_hi->type, dt_hi) && to_hilo_dt(w_lo->type, dt_lo) &&
+                                capture_tensor_i32(nd.src[3], perm) &&
+                                (int64_t) perm.size() >= w_hi->ne[1] + w_lo->ne[1]) {
+                                const int64_t K = w_hi->ne[0], T = nd.ne[1] * nd.ne[2] * nd.ne[3];
+                                const int64_t m_packed = w_hi->ne[1] + w_lo->ne[1];
+                                if (K == x->ne[0] && T == x->ne[1] * x->ne[2] * x->ne[3]) {
+                                    const int64_t row_blk = 4096;
+                                    int32_t * d_perm = static_cast<int32_t *>(amp_gpu_grad_pool_acquire_bytes(imp.gpu_grad_pool, (size_t) m_packed * sizeof(int32_t)));
+                                    float * d_gin = amp_gpu_grad_pool_acquire(imp.gpu_grad_pool, (size_t) (T * K));
+                                    float * d_wblk = (dt_hi != amp::tape_misc::HiloDtype::F32 || dt_lo != amp::tape_misc::HiloDtype::F32)
+                                        ? amp_gpu_grad_pool_acquire(imp.gpu_grad_pool, (size_t) (row_blk * K)) : nullptr;
+                                    float * d_gblk = amp_gpu_grad_pool_acquire(imp.gpu_grad_pool, (size_t) (T * row_blk));
+                                    cublasHandle_t cub = static_cast<cublasHandle_t>(amp_polish_gpu_cublas_ptr());
+                                    cudaStream_t st = static_cast<cudaStream_t>(amp_polish_gpu_stream_ptr());
+                                    if (cub && d_perm && d_gin && d_gblk && (d_wblk || (dt_hi == amp::tape_misc::HiloDtype::F32 && dt_lo == amp::tape_misc::HiloDtype::F32)) &&
+                                        amp_polish_gpu_copy_h2d_bytes(perm.data(), d_perm, (size_t) m_packed * sizeof(int32_t))) {
+                                        amp::tape_misc::HiloTierDesc thi{ dt_hi, w_hi->data, w_hi->ne[1], 0, nullptr, nullptr };
+                                        amp::tape_misc::HiloTierDesc tlo{ dt_lo, w_lo->data, w_lo->ne[1], 0, nullptr, nullptr };
+                                        amp::tape_misc::HiloWorkspace ws{ d_wblk, d_wblk ? (size_t) (row_blk * K) : 0, d_gblk, (size_t) (T * row_blk), nullptr, 0, row_blk };
+                                        const auto dst = amp::tape_misc::hilo_mul_mat_bwd_f32(
+                                            cub, thi, tlo, d_perm, nd.ne[0], K, 0, d_go, T, d_gin, false, ws, st);
+                                        if (dst == amp::tape_misc::LaunchStatus::FAILED_AFTER_WRITE) {
+                                            amp_gpu_grad_pool_release_bytes(imp.gpu_grad_pool, d_perm, (size_t) m_packed * sizeof(int32_t));
+                                            amp_gpu_grad_pool_release(imp.gpu_grad_pool, d_gin, (size_t) (T * K));
+                                            if (d_wblk) amp_gpu_grad_pool_release(imp.gpu_grad_pool, d_wblk, (size_t) (row_blk * K));
+                                            amp_gpu_grad_pool_release(imp.gpu_grad_pool, d_gblk, (size_t) (T * row_blk));
+                                            if (err_out) *err_out = "amp-tape-misc MUL_MAT_HILO CUDA failure after partial write";
+                                            return false;
+                                        }
+                                        if (dst == amp::tape_misc::LaunchStatus::OK) {
+                                            accum_gpu_move_or_add(x, x->ne, d_gin, T * K); d_gin = nullptr;
+                                            gpu_handled = true;
+                                        }
+                                    }
+                                    if (d_perm) amp_gpu_grad_pool_release_bytes(imp.gpu_grad_pool, d_perm, (size_t) m_packed * sizeof(int32_t));
+                                    if (d_gin)  amp_gpu_grad_pool_release(imp.gpu_grad_pool, d_gin, (size_t) (T * K));
+                                    if (d_wblk) amp_gpu_grad_pool_release(imp.gpu_grad_pool, d_wblk, (size_t) (row_blk * K));
+                                    if (d_gblk) amp_gpu_grad_pool_release(imp.gpu_grad_pool, d_gblk, (size_t) (T * row_blk));
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    case GGML_OP_MUL_MAT_HILO_ID: {
+                        if (amp::tape_misc::op_enabled(amp::tape_misc::OP_HILO)) {
+                            const ggml_tensor * w_hi = unwrap_weight_tensor(nd.src[0]);
+                            const ggml_tensor * w_lo = unwrap_weight_tensor(nd.src[1]);
+                            const ggml_tensor * x    = nd.src[2];
+                            const ggml_tensor * ids  = nd.src[3];
+                            auto to_hilo_dt = [](ggml_type t, amp::tape_misc::HiloDtype & out) -> bool {
+                                if (t == GGML_TYPE_F32)  { out = amp::tape_misc::HiloDtype::F32;  return true; }
+                                if (t == GGML_TYPE_F16)  { out = amp::tape_misc::HiloDtype::F16;  return true; }
+                                if (t == GGML_TYPE_BF16) { out = amp::tape_misc::HiloDtype::BF16; return true; }
+                                return false;
+                            };
+                            amp::tape_misc::HiloDtype dt_hi, dt_lo;
+                            std::vector<int32_t> fallback_ids, perm;
+                            if (w_hi && w_lo && x && ids && nd.src[4] && w_hi->data && w_lo->data &&
+                                !ggml_backend_buffer_is_host(tensor_backing_buffer(w_hi)) &&
+                                !ggml_backend_buffer_is_host(tensor_backing_buffer(w_lo)) &&
+                                to_hilo_dt(w_hi->type, dt_hi) && to_hilo_dt(w_lo->type, dt_lo)) {
+                                if ((size_t) idx < imp.used_mask.size()) imp.used_mask[(size_t) idx] |= Impl::CAP_NEED_AUX;
+                                auto iit = imp.ptr_to_idx.find(ids);
+                                const std::vector<int32_t> * id_ptr = !nd.aux_i32.empty() ? &nd.aux_i32
+                                    : ((iit != imp.ptr_to_idx.end() && !imp.nodes[iit->second].val_i32.empty())
+                                       ? &imp.nodes[iit->second].val_i32 : nullptr);
+                                if (!id_ptr && ids->op == GGML_OP_NONE && capture_tensor_i32(ids, fallback_ids)) id_ptr = &fallback_ids;
+                                const int64_t K = w_hi->ne[0], E = w_hi->ne[2], m_logical = nd.ne[0];
+                                const int64_t n_used = ids->ne[0], T = ids->ne[1], x_ne1 = x->ne[1];
+                                const int64_t m_packed = w_hi->ne[1] + w_lo->ne[1];
+                                if (id_ptr && (int64_t) id_ptr->size() >= n_used * T &&
+                                    nd.ne[1] == n_used && nd.ne[2] == T && K == x->ne[0] && x_ne1 > 0 &&
+                                    capture_tensor_i32(nd.src[4], perm) && (int64_t) perm.size() >= m_packed) {
+                                    const bool per_expert_map = E > 1 && (int64_t) perm.size() >= m_packed * E && nd.src[4]->ne[1] == E;
+                                    amp::tape_misc::MoeGrouping grp;
+                                    if (amp::tape_misc::moe_group_counting_sort(id_ptr->data(), T, n_used, E, /*skip_all_negative=*/true, grp)) {
+                                        if (grp.active_exps.empty()) {
+                                            gpu_handled = true;
+                                            break;
+                                        }
+                                        int64_t max_ns = 0;
+                                        for (size_t i = 0; i < grp.active_exps.size(); ++i) {
+                                            max_ns = std::max<int64_t>(max_ns, grp.exp_offsets[i + 1] - grp.exp_offsets[i]);
+                                        }
+                                        const int64_t row_blk = 4096;
+                                        const size_t perm_n = (size_t) m_packed * (size_t) (per_expert_map ? E : 1);
+                                        int32_t * d_perm = static_cast<int32_t *>(amp_gpu_grad_pool_acquire_bytes(imp.gpu_grad_pool, perm_n * sizeof(int32_t)));
+                                        int32_t * d_st   = static_cast<int32_t *>(amp_gpu_grad_pool_acquire_bytes(imp.gpu_grad_pool, (size_t) grp.total_ns * sizeof(int32_t)));
+                                        int32_t * d_sr   = static_cast<int32_t *>(amp_gpu_grad_pool_acquire_bytes(imp.gpu_grad_pool, (size_t) grp.total_ns * sizeof(int32_t)));
+                                        float * d_wblk   = (dt_hi != amp::tape_misc::HiloDtype::F32 || dt_lo != amp::tape_misc::HiloDtype::F32)
+                                            ? amp_gpu_grad_pool_acquire(imp.gpu_grad_pool, (size_t) (row_blk * K)) : nullptr;
+                                        float * d_gblk   = amp_gpu_grad_pool_acquire(imp.gpu_grad_pool, (size_t) (max_ns * row_blk));
+                                        float * d_gin_ex = amp_gpu_grad_pool_acquire(imp.gpu_grad_pool, (size_t) (max_ns * K));
+                                        const int64_t x_nel = x->ne[0] * x->ne[1] * x->ne[2] * x->ne[3];
+                                        float * d_gx = nullptr; bool alr_gx = false;
+                                        cublasHandle_t cub = static_cast<cublasHandle_t>(amp_polish_gpu_cublas_ptr());
+                                        cudaStream_t st = static_cast<cudaStream_t>(amp_polish_gpu_stream_ptr());
+                                        if (cub && d_perm && d_st && d_sr && d_gblk && d_gin_ex &&
+                                            (d_wblk || (dt_hi == amp::tape_misc::HiloDtype::F32 && dt_lo == amp::tape_misc::HiloDtype::F32)) &&
+                                            amp_polish_gpu_copy_h2d_bytes(perm.data(), d_perm, perm_n * sizeof(int32_t)) &&
+                                            amp_polish_gpu_copy_h2d_bytes(grp.slot_t.data(), d_st, (size_t) grp.total_ns * sizeof(int32_t)) &&
+                                            amp_polish_gpu_copy_h2d_bytes(grp.slot_rk.data(), d_sr, (size_t) grp.total_ns * sizeof(int32_t)) &&
+                                            ensure_dst_on_gpu(x, x_nel, /*zero_if_fresh=*/true, d_gx, &alr_gx)) {
+                                            amp::tape_misc::HiloTierDesc thi{ dt_hi, w_hi->data, w_hi->ne[1], (int64_t) (w_hi->nb[2] / ggml_type_size(w_hi->type)), nullptr, nullptr };
+                                            amp::tape_misc::HiloTierDesc tlo{ dt_lo, w_lo->data, w_lo->ne[1], (int64_t) (w_lo->nb[2] / ggml_type_size(w_lo->type)), nullptr, nullptr };
+                                            amp::tape_misc::HiloWorkspace ws{ d_wblk, d_wblk ? (size_t) (row_blk * K) : 0, d_gblk, (size_t) (max_ns * row_blk), d_gin_ex, (size_t) (max_ns * K), row_blk };
+                                            const auto dst = amp::tape_misc::hilo_mul_mat_id_bwd_f32(
+                                                cub, thi, tlo, d_perm, per_expert_map, m_logical, K, E,
+                                                grp.active_exps.data(), grp.exp_offsets.data(), (int64_t) grp.active_exps.size(),
+                                                d_st, d_sr, grp.total_ns, n_used, T, x_ne1, d_go, d_gx, alr_gx, ws, st);
+                                            if (dst == amp::tape_misc::LaunchStatus::FAILED_AFTER_WRITE) {
+                                                amp_gpu_grad_pool_release_bytes(imp.gpu_grad_pool, d_perm, perm_n * sizeof(int32_t));
+                                                amp_gpu_grad_pool_release_bytes(imp.gpu_grad_pool, d_st, (size_t) grp.total_ns * sizeof(int32_t));
+                                                amp_gpu_grad_pool_release_bytes(imp.gpu_grad_pool, d_sr, (size_t) grp.total_ns * sizeof(int32_t));
+                                                if (d_wblk) amp_gpu_grad_pool_release(imp.gpu_grad_pool, d_wblk, (size_t) (row_blk * K));
+                                                amp_gpu_grad_pool_release(imp.gpu_grad_pool, d_gblk, (size_t) (max_ns * row_blk));
+                                                amp_gpu_grad_pool_release(imp.gpu_grad_pool, d_gin_ex, (size_t) (max_ns * K));
+                                                if (err_out) *err_out = "amp-tape-misc MUL_MAT_HILO_ID CUDA failure after partial write";
+                                                return false;
+                                            }
+                                            if (dst == amp::tape_misc::LaunchStatus::OK) gpu_handled = true;
+                                        }
+                                        if (d_perm) amp_gpu_grad_pool_release_bytes(imp.gpu_grad_pool, d_perm, perm_n * sizeof(int32_t));
+                                        if (d_st)   amp_gpu_grad_pool_release_bytes(imp.gpu_grad_pool, d_st, (size_t) grp.total_ns * sizeof(int32_t));
+                                        if (d_sr)   amp_gpu_grad_pool_release_bytes(imp.gpu_grad_pool, d_sr, (size_t) grp.total_ns * sizeof(int32_t));
+                                        if (d_wblk) amp_gpu_grad_pool_release(imp.gpu_grad_pool, d_wblk, (size_t) (row_blk * K));
+                                        if (d_gblk) amp_gpu_grad_pool_release(imp.gpu_grad_pool, d_gblk, (size_t) (max_ns * row_blk));
+                                        if (d_gin_ex) amp_gpu_grad_pool_release(imp.gpu_grad_pool, d_gin_ex, (size_t) (max_ns * K));
+                                    }
+                                }
+                            }
+                        }
+                        break;
+                    }
+#endif
+#if defined(GGML_USE_CUDA) && defined(AMP_HAVE_TAPE_HC)
+                    case GGML_OP_DSV4_HC_PRE: {
+                        const ggml_tensor * x = nd.src[0], * w = nd.src[1];
+                        int64_t xn[4] = {}, wn[4] = {};
+                        const float * d_x = imp.get_gpu_val(x, xn);
+                        const float * d_w = imp.get_gpu_val(w, wn);
+                        if (x && w && d_x && d_w && xn[0] > 0 && xn[1] > 0 && xn[2] > 0) {
+                            const int64_t x_nel = xn[0] * xn[1] * xn[2];
+                            const int64_t w_nel = wn[0] * wn[1] * wn[2] * wn[3];
+                            float * d_gx = amp_gpu_grad_pool_acquire(imp.gpu_grad_pool, (size_t) x_nel);
+                            float * d_gw = amp_gpu_grad_pool_acquire(imp.gpu_grad_pool, (size_t) w_nel);
+                            if (d_gx && d_gw) {
+                                amp_hc_pre_args a{};
+                                a.x = d_x; a.w = d_w; a.g_out = d_go; a.gx = d_gx; a.gw = d_gw;
+                                a.n_embd = xn[0]; a.hc = xn[1]; a.T = xn[2];
+                                for (int d = 0; d < 4; ++d) { a.w_ne[d] = wn[d]; a.out_ne[d] = nd.ne[d]; }
+                                a.x_ne3 = xn[3];
+                                std::memcpy(&a.scale, &nd.op_params[0], sizeof(float));
+                                a.gated = nd.op_params[1];
+                                (void) cudaGetLastError(); // clear stale CUDA error before S2 launch
+                                cudaStream_t st = static_cast<cudaStream_t>(amp_polish_gpu_stream_ptr());
+                                if (amp_hc_pre_bwd_cuda(a, st) == AMP_TAPE_HC_OK) {
+                                    accum_gpu_move_or_add(x, x->ne, d_gx, x_nel); d_gx = nullptr;
+                                    accum_gpu_move_or_add(w, w->ne, d_gw, w_nel); d_gw = nullptr;
+                                    gpu_handled = true;
+                                }
+                            }
+                            if (d_gx) amp_gpu_grad_pool_release(imp.gpu_grad_pool, d_gx, (size_t) x_nel);
+                            if (d_gw) amp_gpu_grad_pool_release(imp.gpu_grad_pool, d_gw, (size_t) w_nel);
+                        }
+                        break;
+                    }
+                    case GGML_OP_DSV4_HC_POST: {
+                        const ggml_tensor * x = nd.src[0], * res = nd.src[1], * post = nd.src[2], * comb = nd.src[3];
+                        int64_t xn[4] = {}, rn[4] = {}, pn[4] = {}, cn[4] = {};
+                        const float * d_x = imp.get_gpu_val(x, xn);
+                        const float * d_p = imp.get_gpu_val(post, pn);
+                        const float * d_r = comb ? imp.get_gpu_val(res, rn) : nullptr;
+                        const float * d_c = comb ? imp.get_gpu_val(comb, cn) : nullptr;
+                        if (x && res && post && d_x && d_p && (!comb || (d_r && d_c))) {
+                            const int64_t n_embd = nd.ne[0], hc = nd.ne[1], T = nd.ne[2];
+                            const int64_t x_nel = n_embd * T, r_nel = n_embd * hc * T, p_nel = hc * T, c_nel = comb ? (hc * hc * T) : 0;
+                            float * d_gx = amp_gpu_grad_pool_acquire(imp.gpu_grad_pool, (size_t) x_nel);
+                            float * d_gr = amp_gpu_grad_pool_acquire(imp.gpu_grad_pool, (size_t) r_nel);
+                            float * d_gp = amp_gpu_grad_pool_acquire(imp.gpu_grad_pool, (size_t) p_nel);
+                            float * d_gc = comb ? amp_gpu_grad_pool_acquire(imp.gpu_grad_pool, (size_t) c_nel) : nullptr;
+                            if (d_gx && d_gr && d_gp && (!comb || d_gc)) {
+                                amp_hc_post_args a{};
+                                a.x = d_x; a.residual = d_r; a.post = d_p; a.comb = d_c; a.g_out = d_go;
+                                a.gx = d_gx; a.gres = d_gr; a.gpost = d_gp; a.gcomb = d_gc;
+                                a.n_embd = n_embd; a.hc = hc; a.T = T;
+                                for (int d = 0; d < 4; ++d) {
+                                    a.x_ne[d] = xn[d]; a.res_ne[d] = res->ne[d]; a.post_ne[d] = pn[d];
+                                    a.comb_ne[d] = comb ? cn[d] : 0; a.out_ne[d] = nd.ne[d];
+                                }
+                                a.op_param0 = nd.op_params[0];
+                                (void) cudaGetLastError();
+                                cudaStream_t st = static_cast<cudaStream_t>(amp_polish_gpu_stream_ptr());
+                                if (amp_hc_post_bwd_cuda(a, st) == AMP_TAPE_HC_OK) {
+                                    accum_gpu_move_or_add(x, x->ne, d_gx, x_nel); d_gx = nullptr;
+                                    accum_gpu_move_or_add(res, res->ne, d_gr, r_nel); d_gr = nullptr;
+                                    accum_gpu_move_or_add(post, post->ne, d_gp, p_nel); d_gp = nullptr;
+                                    if (d_gc) { accum_gpu_move_or_add(comb, comb->ne, d_gc, c_nel); d_gc = nullptr; }
+                                    gpu_handled = true;
+                                }
+                            }
+                            if (d_gx) amp_gpu_grad_pool_release(imp.gpu_grad_pool, d_gx, (size_t) x_nel);
+                            if (d_gr) amp_gpu_grad_pool_release(imp.gpu_grad_pool, d_gr, (size_t) r_nel);
+                            if (d_gp) amp_gpu_grad_pool_release(imp.gpu_grad_pool, d_gp, (size_t) p_nel);
+                            if (d_gc) amp_gpu_grad_pool_release(imp.gpu_grad_pool, d_gc, (size_t) c_nel);
+                        }
+                        break;
+                    }
+                    case GGML_OP_DSV4_HC_COMB: {
+                        const ggml_tensor * mixes = nd.src[0], * scale = nd.src[1], * base = nd.src[2];
+                        int64_t mn[4] = {}, sn[4] = {}, bn[4] = {};
+                        const float * d_m = imp.get_gpu_val(mixes, mn);
+                        const float * d_s = imp.get_gpu_val(scale, sn);
+                        const float * d_b = imp.get_gpu_val(base, bn);
+                        if (mixes && scale && base && d_m && d_s && d_b && mn[0] == 24 && sn[0] >= 3 && bn[0] >= 24) {
+                            const int64_t m_nel = mn[0] * mn[1], s_nel = ggml_nelements(scale), b_nel = ggml_nelements(base);
+                            const bool want_gs = !imp.is_model_weight(scale);
+                            const bool want_gb = !imp.is_model_weight(base);
+                            float * d_gm = amp_gpu_grad_pool_acquire(imp.gpu_grad_pool, (size_t) m_nel);
+                            float * d_gs = want_gs ? amp_gpu_grad_pool_acquire(imp.gpu_grad_pool, (size_t) s_nel) : nullptr;
+                            float * d_gb = want_gb ? amp_gpu_grad_pool_acquire(imp.gpu_grad_pool, (size_t) b_nel) : nullptr;
+                            if (d_gm && (!want_gs || d_gs) && (!want_gb || d_gb)) {
+                                amp_hc_comb_args a{};
+                                a.mixes = d_m; a.scale = d_s; a.base = d_b; a.g_out = d_go;
+                                a.gmix = d_gm; a.gscale = d_gs; a.gbase = d_gb;
+                                a.hc = 4; a.mix_dim = mn[0]; a.T = mn[1]; a.mix_ne2 = mn[2]; a.mix_ne3 = mn[3];
+                                a.scale_len = s_nel; a.base_len = b_nel;
+                                for (int d = 0; d < 4; ++d) a.out_ne[d] = nd.ne[d];
+                                std::memcpy(&a.eps, &nd.op_params[0], sizeof(float));
+                                std::memcpy(&a.n_iter, &nd.op_params[1], sizeof(int32_t));
+                                (void) cudaGetLastError();
+                                cudaStream_t st = static_cast<cudaStream_t>(amp_polish_gpu_stream_ptr());
+                                if (amp_hc_comb_bwd_cuda(a, st) == AMP_TAPE_HC_OK) {
+                                    accum_gpu_move_or_add(mixes, mixes->ne, d_gm, m_nel); d_gm = nullptr;
+                                    if (d_gs) { accum_gpu_move_or_add(scale, scale->ne, d_gs, s_nel); d_gs = nullptr; }
+                                    if (d_gb) { accum_gpu_move_or_add(base, base->ne, d_gb, b_nel); d_gb = nullptr; }
+                                    gpu_handled = true;
+                                }
+                            }
+                            if (d_gm) amp_gpu_grad_pool_release(imp.gpu_grad_pool, d_gm, (size_t) m_nel);
+                            if (d_gs) amp_gpu_grad_pool_release(imp.gpu_grad_pool, d_gs, (size_t) s_nel);
+                            if (d_gb) amp_gpu_grad_pool_release(imp.gpu_grad_pool, d_gb, (size_t) b_nel);
+                        }
+                        break;
+                    }
+                    case GGML_OP_DSV4_HC_DOWN: {
+                        const ggml_tensor * x = nd.src[0], * w_norm = nd.src[1], * w_down = nd.src[2], * w_inj = nd.src[3];
+                        const ggml_tensor * wu_d = w_down ? unwrap_weight_tensor(w_down) : nullptr;
+                        const ggml_tensor * wu_i = w_inj ? unwrap_weight_tensor(w_inj) : nullptr;
+                        const bool want_lin_hooks = hooks.on_linear &&
+                            ((wu_d && imp.is_model_weight(wu_d) && (!imp.need_linear_y_fn || imp.need_linear_y_fn(GraphInspector::canonical_tensor_name(wu_d->name), wu_d))) ||
+                             (wu_i && imp.is_model_weight(wu_i) && (!imp.need_linear_y_fn || imp.need_linear_y_fn(GraphInspector::canonical_tensor_name(wu_i->name), wu_i))));
+                        if (!want_lin_hooks && x && w_norm && w_down &&
+                            w_down->type == GGML_TYPE_F32 && (!w_inj || w_inj->type == GGML_TYPE_F32)) {
+                            int64_t xn[4] = {}, wnn[4] = {}, wdn[4] = {}, win[4] = {};
+                            const float * d_x  = imp.get_gpu_val(x, xn);
+                            const float * d_wn = imp.get_gpu_val(w_norm, wnn);
+                            const float * d_wd = imp.get_gpu_val(w_down, wdn);
+                            const float * d_wi = w_inj ? imp.get_gpu_val(w_inj, win) : nullptr;
+                            if (d_x && d_wn && d_wd && (!w_inj || d_wi) &&
+                                xn[0] > 0 && xn[1] > 0 && xn[2] > 0 &&
+                                wnn[0] == xn[0] && wnn[1] == xn[1] && wnn[2] == 1 && wnn[3] == 1) {
+                                const int64_t n_embd = xn[0], hc = xn[1], T = xn[2], R = w_down->ne[1];
+                                float eps = 1e-6f, lo_scale = 1.0f, inj_scale = 1.0f; int32_t hc_inj = 0;
+                                std::memcpy(&eps, &nd.op_params[0], sizeof(float));
+                                std::memcpy(&hc_inj, &nd.op_params[1], sizeof(int32_t));
+                                std::memcpy(&lo_scale, &nd.op_params[2], sizeof(float));
+                                std::memcpy(&inj_scale, &nd.op_params[3], sizeof(float));
+                                const bool need_wd_g = !imp.is_model_weight(wu_d);
+                                const bool need_wi_g = w_inj && !imp.is_model_weight(wu_i);
+                                const int64_t x_nel = n_embd * hc * T, wn_nel = n_embd * hc;
+                                const int64_t wd_nel = R * hc * n_embd, wi_nel = w_inj ? ((int64_t) hc_inj * hc * n_embd) : 0;
+                                float * d_gx = amp_gpu_grad_pool_acquire(imp.gpu_grad_pool, (size_t) x_nel);
+                                float * d_gwn = amp_gpu_grad_pool_acquire(imp.gpu_grad_pool, (size_t) wn_nel);
+                                float * d_gwd = need_wd_g ? amp_gpu_grad_pool_acquire(imp.gpu_grad_pool, (size_t) wd_nel) : nullptr;
+                                float * d_gwi = need_wi_g ? amp_gpu_grad_pool_acquire(imp.gpu_grad_pool, (size_t) wi_nel) : nullptr;
+                                if (d_gx && d_gwn && (!need_wd_g || d_gwd) && (!need_wi_g || d_gwi)) {
+                                    amp_hc_down_args a{};
+                                    a.x = d_x; a.w_norm = d_wn; a.w_down = d_wd; a.w_inject = d_wi; a.g_out = d_go;
+                                    a.gx = d_gx; a.gwn = d_gwn; a.gwd = d_gwd; a.gwi = d_gwi;
+                                    a.n_embd = n_embd; a.hc = hc; a.T = T; a.R = R; a.hc_inj = hc_inj;
+                                    a.g_out_nel = nel; a.x_ne3 = xn[3];
+                                    a.w_down_ne0 = w_down->ne[0];
+                                    a.w_inj_ne0 = w_inj ? w_inj->ne[0] : 0; a.w_inj_ne1 = w_inj ? w_inj->ne[1] : 0;
+                                    a.eps = eps; a.lo_scale = lo_scale; a.inj_scale = inj_scale;
+                                    (void) cudaGetLastError();
+                                    cudaStream_t st = static_cast<cudaStream_t>(amp_polish_gpu_stream_ptr());
+                                    if (amp_hc_down_bwd_cuda(a, st) == AMP_TAPE_HC_OK) {
+                                        accum_gpu_move_or_add(x, x->ne, d_gx, x_nel); d_gx = nullptr;
+                                        accum_gpu_move_or_add(w_norm, w_norm->ne, d_gwn, wn_nel); d_gwn = nullptr;
+                                        if (d_gwd) { accum_gpu_move_or_add(w_down, w_down->ne, d_gwd, wd_nel); d_gwd = nullptr; }
+                                        if (d_gwi) { accum_gpu_move_or_add(w_inj, w_inj->ne, d_gwi, wi_nel); d_gwi = nullptr; }
+                                        gpu_handled = true;
+                                    }
+                                }
+                                if (d_gx) amp_gpu_grad_pool_release(imp.gpu_grad_pool, d_gx, (size_t) x_nel);
+                                if (d_gwn) amp_gpu_grad_pool_release(imp.gpu_grad_pool, d_gwn, (size_t) wn_nel);
+                                if (d_gwd) amp_gpu_grad_pool_release(imp.gpu_grad_pool, d_gwd, (size_t) wd_nel);
+                                if (d_gwi) amp_gpu_grad_pool_release(imp.gpu_grad_pool, d_gwi, (size_t) wi_nel);
+                            }
+                        }
+                        break;
+                    }
+                    case GGML_OP_DSV4_HC_UP: {
+                        const ggml_tensor * x = nd.src[0], * w_norm = nd.src[1], * dn = nd.src[2], * w_up = nd.src[3];
+                        const ggml_tensor * wu_up = w_up ? unwrap_weight_tensor(w_up) : nullptr;
+                        const bool want_lin_up = hooks.on_linear && wu_up && imp.is_model_weight(wu_up) &&
+                            (!imp.need_linear_y_fn || imp.need_linear_y_fn(GraphInspector::canonical_tensor_name(wu_up->name), wu_up));
+                        if (!want_lin_up && x && w_norm && dn && w_up && w_up->type == GGML_TYPE_F32) {
+                            int64_t xn[4] = {}, wnn[4] = {}, dnn[4] = {}, wun[4] = {};
+                            const float * d_x  = imp.get_gpu_val(x, xn);
+                            const float * d_wn = imp.get_gpu_val(w_norm, wnn);
+                            const float * d_dn = imp.get_gpu_val(dn, dnn);
+                            const float * d_wu = imp.get_gpu_val(w_up, wun);
+                            if (d_x && d_wn && d_dn && d_wu &&
+                                xn[0] > 0 && xn[1] > 0 && xn[2] > 0 &&
+                                wnn[0] == xn[0] && wnn[1] == xn[1] && wnn[2] == 1 && wnn[3] == 1) {
+                                const int64_t n_embd = xn[0], hc = xn[1], T = xn[2], R = w_up->ne[0];
+                                float out_scale = 1.0f; int32_t hc_inj = 0;
+                                std::memcpy(&out_scale, &nd.op_params[0], sizeof(float));
+                                std::memcpy(&hc_inj, &nd.op_params[1], sizeof(int32_t));
+                                const bool need_wu_g = !imp.is_model_weight(wu_up);
+                                const int64_t x_nel = n_embd * hc * T, wn_nel = n_embd * hc;
+                                const int64_t dn_nel = (R + hc_inj + hc) * T, wu_nel = R * hc * n_embd;
+                                float * d_gx = amp_gpu_grad_pool_acquire(imp.gpu_grad_pool, (size_t) x_nel);
+                                float * d_gwn = amp_gpu_grad_pool_acquire(imp.gpu_grad_pool, (size_t) wn_nel);
+                                float * d_gdn = amp_gpu_grad_pool_acquire(imp.gpu_grad_pool, (size_t) dn_nel);
+                                float * d_gwu = need_wu_g ? amp_gpu_grad_pool_acquire(imp.gpu_grad_pool, (size_t) wu_nel) : nullptr;
+                                if (d_gx && d_gwn && d_gdn && (!need_wu_g || d_gwu)) {
+                                    amp_hc_up_args a{};
+                                    a.x = d_x; a.w_norm = d_wn; a.dn = d_dn; a.w_up = d_wu; a.g_out = d_go;
+                                    a.gx = d_gx; a.gwn = d_gwn; a.gdn = d_gdn; a.gwup = d_gwu;
+                                    a.n_embd = n_embd; a.hc = hc; a.T = T; a.R = R; a.hc_inj = hc_inj;
+                                    a.dn_nel = dn_nel; a.x_ne3 = xn[3]; a.w_up_ne1 = w_up->ne[1];
+                                    for (int d = 0; d < 4; ++d) a.out_ne[d] = nd.ne[d];
+                                    a.out_scale = out_scale;
+                                    (void) cudaGetLastError();
+                                    cudaStream_t st = static_cast<cudaStream_t>(amp_polish_gpu_stream_ptr());
+                                    if (amp_hc_up_bwd_cuda(a, st) == AMP_TAPE_HC_OK) {
+                                        accum_gpu_move_or_add(x, x->ne, d_gx, x_nel); d_gx = nullptr;
+                                        accum_gpu_move_or_add(w_norm, w_norm->ne, d_gwn, wn_nel); d_gwn = nullptr;
+                                        accum_gpu_move_or_add(dn, dn->ne, d_gdn, dn_nel); d_gdn = nullptr;
+                                        if (d_gwu) { accum_gpu_move_or_add(w_up, w_up->ne, d_gwu, wu_nel); d_gwu = nullptr; }
+                                        gpu_handled = true;
+                                    }
+                                }
+                                if (d_gx) amp_gpu_grad_pool_release(imp.gpu_grad_pool, d_gx, (size_t) x_nel);
+                                if (d_gwn) amp_gpu_grad_pool_release(imp.gpu_grad_pool, d_gwn, (size_t) wn_nel);
+                                if (d_gdn) amp_gpu_grad_pool_release(imp.gpu_grad_pool, d_gdn, (size_t) dn_nel);
+                                if (d_gwu) amp_gpu_grad_pool_release(imp.gpu_grad_pool, d_gwu, (size_t) wu_nel);
+                            }
+                        }
+                        break;
+                    }
+#endif
+#if defined(GGML_USE_CUDA) && defined(AMP_HAVE_TAPE_OPS)
+                    case GGML_OP_SSM_CONV: {
+                        const bool is_tree = (nd.op_params[GGML_TREE1SEQ_CONV_OP_PARAM] == GGML_TREE1SEQ_CONV_MAGIC);
+                        const bool is_leaf = (nd.op_params[0] != 0);
+                        if (imp.enable_gdn_grad && !is_tree && !is_leaf && nd.src[0] && nd.src[1] &&
+                            (amp_tape_ops::amp_tape_ops_gpu_mask() & amp_tape_ops::AMP_TAPE_OPS_GPU_SSM_CONV) != 0u) {
+                            const int64_t nc = nd.src[1]->ne[0], ncs = nd.src[0]->ne[0];
+                            const int64_t nr = nd.src[0]->ne[1], n_t = nd.ne[1], n_s = nd.ne[2];
+                            if (nd.ne[0] == nr && ncs == nc - 1 + n_t && (int64_t) nd.aux_f32.size() == nc * nr) {
+                                const int64_t k_nel = nc * nr, gs0_nel = ncs * nr * n_s;
+                                float * d_k   = amp_gpu_grad_pool_acquire(imp.gpu_grad_pool, (size_t) k_nel);
+                                float * d_gs0 = amp_gpu_grad_pool_acquire(imp.gpu_grad_pool, (size_t) gs0_nel);
+                                if (d_k && d_gs0 && amp_polish_gpu_copy_h2d_bytes(nd.aux_f32.data(), d_k, (size_t) k_nel * sizeof(float))) {
+                                    (void) cudaGetLastError(); // clear stale CUDA error before S1 launch
+                                    cudaStream_t st = static_cast<cudaStream_t>(amp_polish_gpu_stream_ptr());
+                                    if (amp_tape_ops::amp_ssm_conv_bwd_cuda(d_go, d_k, nc, ncs, nr, n_t, n_s, d_gs0, st) == amp_tape_ops::AMP_TAPE_OPS_OK) {
+                                        if ((size_t) idx < imp.used_mask.size()) imp.used_mask[(size_t) idx] |= Impl::CAP_NEED_AUX;
+                                        accum_gpu_move_or_add(nd.src[0], nd.src[0]->ne, d_gs0, gs0_nel);
+                                        d_gs0 = nullptr;
+                                        gpu_handled = true;
+                                    }
+                                }
+                                if (d_k)   amp_gpu_grad_pool_release(imp.gpu_grad_pool, d_k, (size_t) k_nel);
+                                if (d_gs0) amp_gpu_grad_pool_release(imp.gpu_grad_pool, d_gs0, (size_t) gs0_nel);
+                            }
+                        }
+                        break;
+                    }
+                    case GGML_OP_GATED_DELTA_NET: {
+                        const bool is_tree  = (nd.op_params[GGML_TREE1SEQ_GDN_OP_PARAM] == GGML_TREE1SEQ_GDN_MAGIC);
+                        const bool has_pref = (nd.op_params[2] > 0);
+                        if (imp.enable_gdn_grad && !is_tree && !has_pref &&
+                            (amp_tape_ops::amp_tape_ops_gpu_mask() & amp_tape_ops::AMP_TAPE_OPS_GPU_GDN) != 0u &&
+                            nd.src[0] && nd.src[1] && nd.src[2] && nd.src[3] && nd.src[4] && nd.src[5]) {
+                            int64_t qn[4] = {}, kn[4] = {}, vn[4] = {}, gn[4] = {}, bn[4] = {}, sn[4] = {};
+                            const float * d_q = imp.get_gpu_val(nd.src[0], qn);
+                            const float * d_k = imp.get_gpu_val(nd.src[1], kn);
+                            const float * d_v = imp.get_gpu_val(nd.src[2], vn);
+                            const float * d_g = imp.get_gpu_val(nd.src[3], gn);
+                            const float * d_b = imp.get_gpu_val(nd.src[4], bn);
+                            const float * d_s = imp.get_gpu_val(nd.src[5], sn);
+                            if (d_q && d_k && d_v && d_g && d_b && d_s) {
+                                const int64_t S_v = vn[0], H = vn[1], T = vn[2], B = vn[3];
+                                const int64_t H_q = qn[1], H_k = kn[1], B_q = qn[3], B_k = kn[3], G_d = gn[0];
+                                const int64_t attn_elems = S_v * H * T * B;
+                                if (S_v > 0 && attn_elems > 0 && attn_elems <= nel &&
+                                    qn[0] == S_v && kn[0] == S_v && qn[2] == T && kn[2] == T &&
+                                    gn[1] == H && gn[2] == T && gn[3] == B &&
+                                    bn[0] == 1 && bn[1] == H && bn[2] == T && bn[3] == B &&
+                                    (sn[0] * sn[1] * sn[2] * sn[3]) == S_v * S_v * H * B) {
+                                    size_t ws_bytes = 0;
+                                    if (amp_tape_ops::amp_gdn_bwd_workspace_bytes(S_v, H, H_q, H_k, T, B, B_q, B_k, G_d, /*ckpt_stride=*/0, &ws_bytes)) {
+                                        const int64_t q_nel = qn[0] * qn[1] * qn[2] * qn[3];
+                                        const int64_t k_nel = kn[0] * kn[1] * kn[2] * kn[3];
+                                        const int64_t v_nel = vn[0] * vn[1] * vn[2] * vn[3];
+                                        const int64_t g_nel = gn[0] * gn[1] * gn[2] * gn[3];
+                                        const int64_t b_nel = bn[0] * bn[1] * bn[2] * bn[3];
+                                        float * d_gq = amp_gpu_grad_pool_acquire(imp.gpu_grad_pool, (size_t) q_nel);
+                                        float * d_gk = amp_gpu_grad_pool_acquire(imp.gpu_grad_pool, (size_t) k_nel);
+                                        float * d_gv = amp_gpu_grad_pool_acquire(imp.gpu_grad_pool, (size_t) v_nel);
+                                        float * d_gg = amp_gpu_grad_pool_acquire(imp.gpu_grad_pool, (size_t) g_nel);
+                                        float * d_gb = amp_gpu_grad_pool_acquire(imp.gpu_grad_pool, (size_t) b_nel);
+                                        void * d_ws  = (ws_bytes > 0) ? amp_gpu_grad_pool_acquire_bytes(imp.gpu_grad_pool, ws_bytes) : nullptr;
+                                        if (d_gq && d_gk && d_gv && d_gg && d_gb && (ws_bytes == 0 || d_ws)) {
+                                            (void) cudaGetLastError(); // clear stale CUDA error before S1 launch
+                                            cudaStream_t st = static_cast<cudaStream_t>(amp_polish_gpu_stream_ptr());
+                                            const auto gst = amp_tape_ops::amp_gdn_bwd_cuda(
+                                                d_q, d_k, d_v, d_g, d_b, d_s, d_go,
+                                                S_v, H, H_q, H_k, T, B, B_q, B_k, G_d,
+                                                d_gq, d_gk, d_gv, d_gg, d_gb, nullptr,
+                                                /*ckpt_stride=*/0, d_ws, ws_bytes, st);
+                                            if (gst == amp_tape_ops::AMP_TAPE_OPS_OK) {
+                                                accum_gpu_move_or_add(nd.src[0], qn, d_gq, q_nel); d_gq = nullptr;
+                                                accum_gpu_move_or_add(nd.src[1], kn, d_gk, k_nel); d_gk = nullptr;
+                                                accum_gpu_move_or_add(nd.src[2], vn, d_gv, v_nel); d_gv = nullptr;
+                                                accum_gpu_move_or_add(nd.src[3], gn, d_gg, g_nel); d_gg = nullptr;
+                                                accum_gpu_move_or_add(nd.src[4], bn, d_gb, b_nel); d_gb = nullptr;
+                                                gpu_handled = true;
+                                            }
+                                        }
+                                        if (d_gq) amp_gpu_grad_pool_release(imp.gpu_grad_pool, d_gq, (size_t) q_nel);
+                                        if (d_gk) amp_gpu_grad_pool_release(imp.gpu_grad_pool, d_gk, (size_t) k_nel);
+                                        if (d_gv) amp_gpu_grad_pool_release(imp.gpu_grad_pool, d_gv, (size_t) v_nel);
+                                        if (d_gg) amp_gpu_grad_pool_release(imp.gpu_grad_pool, d_gg, (size_t) g_nel);
+                                        if (d_gb) amp_gpu_grad_pool_release(imp.gpu_grad_pool, d_gb, (size_t) b_nel);
+                                        if (d_ws) amp_gpu_grad_pool_release_bytes(imp.gpu_grad_pool, d_ws, ws_bytes);
+                                    }
+                                }
+                            }
+                        }
+                        break;
+                    }
+#endif
                     default:
                         break;
                 }
@@ -3717,6 +5961,7 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                             const auto it_g = tmp_g.find(w);
                             if (it_g != tmp_g.end() && (int64_t) it_g->second.size() == w->ne[0]) {
                                 const std::string wn = GraphInspector::canonical_tensor_name(w->name);
+                                imp.any_hook_fired_this_seq = true;
                                 hooks.on_bias(wn, w, it_g->second.data(), w->ne[0]);
                             }
                             return;
@@ -3815,8 +6060,10 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                     if (is_norm_w1) {
                         const std::string wn = GraphInspector::canonical_tensor_name(w1->name);
                         if (hooks.on_norm_rows && wn.find("norm") != std::string::npos) {
+                            imp.any_hook_fired_this_seq = true;
                             hooks.on_norm_rows(wn, w1, x0p, gop, n_rows, s0);
                         } else if (hooks.on_norm_weight) {
+                            imp.any_hook_fired_this_seq = true;
                             hooks.on_norm_weight(wn, w1, gw.data(), w1->ne[0]);
                         }
                     } else {
@@ -3883,6 +6130,7 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                         std::unordered_map<const ggml_tensor *, std::vector<float>> tmp_g;
                         accum_broadcast(tmp_g, w0, w0->ne, g0.data(), nd.ne, 1.0f);
                         const std::string wn = GraphInspector::canonical_tensor_name(w0->name);
+                        imp.any_hook_fired_this_seq = true;
                         hooks.on_norm_weight(wn, w0, tmp_g[w0].data(), w0->ne[0]);
                     } else if (s0_eq) {
                         accum_move_or_add(grads, nd.src[0], nd.src[0]->ne, std::move(g0), imp.n_threads);
@@ -3922,6 +6170,7 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                         std::unordered_map<const ggml_tensor *, std::vector<float>> tmp_g;
                         accum_broadcast(tmp_g, w1, w1->ne, g1.data(), nd.ne, 1.0f);
                         const std::string wn = GraphInspector::canonical_tensor_name(w1->name);
+                        imp.any_hook_fired_this_seq = true;
                         hooks.on_norm_weight(wn, w1, tmp_g[w1].data(), w1->ne[0]);
                     } else if (s1_eq) {
                         accum_move_or_add(grads, nd.src[1], nd.src[1]->ne, std::move(g1), imp.n_threads);
@@ -4382,6 +6631,7 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                             }
                             if (imp.need_linear_y_fn || x_ptr != nullptr) {
                                 const auto ht0 = std::chrono::steady_clock::now();
+                                imp.any_hook_fired_this_seq = true;
                                 hooks.on_linear(wn, w, x_ptr, y_ptr, g_out.data(), T, M, K);
                                 imp.ms_hooks += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ht0).count();
                             }
@@ -4451,6 +6701,7 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                                 const auto * xv_suh = imp.get_val(x, xn_suh);
                                 if (xv_suh && (int64_t) xv_suh->size() == T * K) {
                                     const auto ht0 = std::chrono::steady_clock::now();
+                                    imp.any_hook_fired_this_seq = true;
                                     hooks.on_input_scale_grad(wn, w, xv_suh->data(), G_in_tmp.data(), T, M, K);
                                     imp.ms_hooks += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ht0).count();
                                 }
@@ -4600,7 +6851,7 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                         slots_flat.reserve((size_t) total_ns);
 
                         const float * y_val_ptr = nullptr;
-                        if (want_moe) {
+                        if (want_moe && (imp.need_linear_y_fn || nd.has_val || nd.has_gpu_val || nd.has_spill_val)) {
                             int64_t yn[4] = {};
                             const auto * yv = imp.get_val(nd.ptr, yn);
                             if (yv && (int64_t) yv->size() == top_k * T * M) y_val_ptr = yv->data();
@@ -4656,7 +6907,15 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                                     x_ex_ptr = x_ex.data();
                                 }
                                 const float * y_ex_ptr = y_val_ptr ? (y_ex_all.data() + (size_t) s0 * (size_t) M) : nullptr;
+                                if (hooks.on_moe_slot_tokens) {
+                                    std::vector<int32_t> slot_toks((size_t) ns);
+                                    for (int64_t s = 0; s < ns; ++s) {
+                                        slot_toks[(size_t) s] = (int32_t) slots_flat[(size_t) (s0 + s)].first;
+                                    }
+                                    hooks.on_moe_slot_tokens(slot_toks.data(), ns);
+                                }
                                 const auto ht0 = std::chrono::steady_clock::now();
+                                imp.any_hook_fired_this_seq = true;
                                 hooks.on_moe_linear(wn, w, ex, x_ex_ptr, y_ex_ptr, g_ex_all.data() + (size_t) s0 * (size_t) M, ns, M, K);
                                 imp.ms_hooks += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ht0).count();
                             }
@@ -4866,6 +7125,10 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                 break;
             }
             case GGML_OP_FLASH_ATTN_EXT: {
+                if (nd.aux_gpu_mask_fail_after_write) {
+                    if (err_out) *err_out = "amp-tape-misc mask_unpack CUDA failure after partial write";
+                    return false;
+                }
                 // Exact causal scaled dot-product attention VJP on Q [d, T, n_h], K [d, kv_len, n_h_kv], V [dv, kv_len, n_h_kv]
                 // Output is [dv, n_h, T] (permuted in llama.cpp flash_attn_ext!).
                 const ggml_tensor * q = nd.src[0];
@@ -4885,7 +7148,8 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                             (nd.src[3]->type == GGML_TYPE_F16 || nd.src[3]->type == GGML_TYPE_F32 || nd.src[3]->type == GGML_TYPE_I32);
                     if (vn[1] == kv_len && qn[3] == 1 && kn[3] == 1 && vn[3] == 1 &&
                             nd.ne[0] == dv && nd.ne[1] == n_h && nd.ne[2] == T && nd.ne[3] == 1 &&
-                            !nd.src[5] && !nd.src[6] && !nd.src[7] && (!nd.src[8] || qsa_hint_only) && !nd.src[9]) {
+                            !nd.src[5] && !nd.src[6] && !nd.src[7] && (!nd.src[8] || qsa_hint_only) && !nd.src[9] &&
+                            !nd.src[10] && !nd.src[11]) {
                         float scale, max_bias, softcap;
                         std::memcpy(&scale,    &nd.op_params[0], sizeof(float));
                         std::memcpy(&max_bias, &nd.op_params[1], sizeof(float));
@@ -4901,13 +7165,27 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                         std::vector<float> gv(vv->size(), 0.0f);
 
                         const ggml_tensor * mask = nd.src[3];
+                        // P1-3 fix: materialize GPU-unpacked 1-bit mask into aux_f32 before CPU fallback!
+                        std::vector<float> gpu_mask_host;
+                        const float * cpu_mask_ptr = nd.aux_f32.data();
+                        int64_t cpu_mask_nel = (int64_t) nd.aux_f32.size();
+#ifdef GGML_USE_CUDA
+                        if (cpu_mask_nel == 0 && nd.aux_gpu_mask_ok && nd.aux_gpu_mask && nd.aux_gpu_mask_nel > 0) {
+                            gpu_mask_host.resize((size_t) nd.aux_gpu_mask_nel);
+                            if (amp_polish_gpu_copy_d2h(nd.aux_gpu_mask, gpu_mask_host.data(), nd.aux_gpu_mask_nel)) {
+                                ++imp.gpu_d2h_syncs;
+                                cpu_mask_ptr = gpu_mask_host.data();
+                                cpu_mask_nel = nd.aux_gpu_mask_nel;
+                            }
+                        }
+#endif
                         const bool is_kqpos = mask && !nd.src[6] &&
                                 ((nd.op_params[GGML_FA_KQPOS_PARAM] & GGML_FA_KQPOS_BIT) != 0 || ggml_kqpos_input_is(mask));
                         const int64_t mask_heads = (mask && !is_kqpos) ? mask->ne[2] : 1;
                         const bool mask_bad = mask && (is_kqpos
-                                ? (kv_len <= 0 || (int64_t) nd.aux_f32.size() < kv_len * T || ((int64_t) nd.aux_f32.size() % kv_len) != 0)
+                                ? (kv_len <= 0 || cpu_mask_nel < kv_len * T || (cpu_mask_nel % kv_len) != 0)
                                 : (mask->ne[1] < T || mask->ne[3] != 1 || mask_heads <= 0 || n_h % mask_heads != 0 ||
-                                   (int64_t) nd.aux_f32.size() != kv_len * ggml_nrows(mask)));
+                                   cpu_mask_nel != kv_len * ggml_nrows(mask)));
                         if (mask_bad) {
                             record_drop(nd.op, g_out, nel, "attention mask not captured on");
                             if (imp.strict_unhandled) {
@@ -4916,7 +7194,7 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                             }
                             break;
                         }
-                        const int64_t mask_rows_per_head = is_kqpos ? ((int64_t) nd.aux_f32.size() / kv_len) : (mask ? mask->ne[1] : 0);
+                        const int64_t mask_rows_per_head = is_kqpos ? (cpu_mask_nel / kv_len) : (mask ? mask->ne[1] : 0);
                         if (mask) imp.used_mask[(size_t) idx] |= Impl::CAP_NEED_AUX;
                         const bool input_cast = mask && mask->op == GGML_OP_CPY && mask->src[0] && mask->src[0]->op == GGML_OP_NONE;
                         // Hard discrete top-k sparse selection masks (e.g. QSA kq_mask_qsa / indexer_sel built from
@@ -4927,7 +7205,7 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                                  mask->op == GGML_OP_SET_ROWS);
                         const bool mask_grad = mask && mask->op != GGML_OP_NONE && !input_cast && !discrete_sel_mask &&
                                 (mask->type == GGML_TYPE_F16 || mask->type == GGML_TYPE_F32 || mask->type == GGML_TYPE_BF16);
-                        std::vector<float> gm(mask_grad ? nd.aux_f32.size() : 0, 0.0f);
+                        std::vector<float> gm(mask_grad ? (size_t) cpu_mask_nel : 0u, 0.0f);
 
                         // The mask and SET_ROWS IDs use physical KV slots. A wrapped window need not start at slot pos_offset.
                         bool fa_gpu_ok = false;
@@ -4935,7 +7213,7 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                         if (imp.use_cuda && d <= 512 && dv <= 512 && mask && mask_heads == 1 && !mask_grad && !sinks) {
                             fa_gpu_ok = amp_yaqa_cuda_flash_attn_bwd(
                                 qv->data(), kv->data(), vv->data(),
-                                nd.aux_f32.data(),
+                                cpu_mask_ptr,
                                 g_out.data(),
                                 T, kv_len, n_h, n_h_kv, d, dv, scale, 0,
                                 gq.data(), gk.data(), gv.data(), softcap, max_bias);
@@ -4954,7 +7232,7 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                                             const float * q_vec = qv->data() + (size_t) ((h * T + qi) * d);
                                             const float * do_vec = g_out.data() + (size_t) ((qi * n_h + h) * dv);
                                             const size_t offset = mask ? (size_t) (((h % mask_heads) * mask_rows_per_head + qi) * kv_len) : 0;
-                                            const float * m_row = mask ? nd.aux_f32.data() + offset : nullptr;
+                                            const float * m_row = mask ? cpu_mask_ptr + offset : nullptr;
                                             float mx = sinks ? (*sinks)[(size_t) h] : -INFINITY;
                                             for (int64_t kj = 0; kj < kv_len; ++kj) {
                                                 if (m_row && m_row[kj] == -INFINITY) {
@@ -5291,12 +7569,12 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                 if (nd.src[0]) {
                     const int64_t * sne = nd.src[0]->ne;
                     const int64_t snel = sne[0] * sne[1] * sne[2] * sne[3];
-                    // left padding (ggml_pad_ext lp0..lp3 in op_params[0,2,4,6]; NemoChonk pads the query on the left
-                    // along the update axis). Circular padding is not a plain slice: leave it unhandled so strict mode says so.
-                    const bool use_left_pad = imp.m5_ops || imp.polish_mode;
-                    const int64_t lp[4] = { use_left_pad ? nd.op_params[0] : 0, use_left_pad ? nd.op_params[2] : 0,
-                                            use_left_pad ? nd.op_params[4] : 0, use_left_pad ? nd.op_params[6] : 0 };
-                    const bool lp_ok = (!use_left_pad || nd.op_params[8] == 0) &&
+                    // Always honor left padding (ggml_pad_ext lp0..lp3 in op_params[0,2,4,6]; NemoChonk pads the query on the left
+                    // along the update axis; standard right-only ggml_pad sets lp0..lp3 == 0 and circular == 0).
+                    // Circular padding (op_params[8] != 0) is not a plain slice: leave it unhandled so strict mode says so.
+                    const int64_t lp[4] = { nd.op_params[0], nd.op_params[2],
+                                            nd.op_params[4], nd.op_params[6] };
+                    const bool lp_ok = (nd.op_params[8] == 0) &&
                                        lp[0] >= 0 && lp[1] >= 0 && lp[2] >= 0 && lp[3] >= 0 &&
                                        lp[0] + sne[0] <= nd.ne[0] && lp[1] + sne[1] <= nd.ne[1] &&
                                        lp[2] + sne[2] <= nd.ne[2] && lp[3] + sne[3] <= nd.ne[3];
@@ -5928,14 +8206,17 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                                     std::memcpy(G_comb.data() + (size_t) t * (size_t) (R + hc_inj), G_d_hook.data() + (size_t) t * (size_t) R, (size_t) R * sizeof(float));
                                     std::memcpy(G_comb.data() + (size_t) t * (size_t) (R + hc_inj) + (size_t) R, G_i_hook.data() + (size_t) t * (size_t) hc_inj, (size_t) hc_inj * sizeof(float));
                                 }
+                                imp.any_hook_fired_this_seq = true;
                                 hooks.on_linear(GraphInspector::canonical_tensor_name(wu_d->name), wu_d,
                                                 X_norm_hook.data(), nullptr, G_comb.data(), T, R + hc_inj, hc * n_embd);
                             } else {
                                 if (wu_d && imp.is_model_weight(wu_d) && wu_d->ne[1] == R) {
+                                    imp.any_hook_fired_this_seq = true;
                                     hooks.on_linear(GraphInspector::canonical_tensor_name(wu_d->name), wu_d,
                                                     X_norm_hook.data(), nullptr, G_d_hook.data(), T, R, hc * n_embd);
                                 }
                                 if (wu_i && imp.is_model_weight(wu_i) && wu_i->ne[1] == hc_inj) {
+                                    imp.any_hook_fired_this_seq = true;
                                     hooks.on_linear(GraphInspector::canonical_tensor_name(wu_i->name), wu_i,
                                                     X_norm_hook.data(), nullptr, G_i_hook.data(), T, hc_inj, hc * n_embd);
                                 }
@@ -6017,6 +8298,7 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                             }
                         }
                         if (want_lin_up) {
+                            imp.any_hook_fired_this_seq = true;
                             hooks.on_linear(GraphInspector::canonical_tensor_name(wu_up->name), wu_up,
                                             act, nullptr, G_up_hook.data(), T, hc * n_embd, R);
                         }
@@ -6104,6 +8386,12 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                 break;
             }
         }
+#ifdef AMP_HAVE_TAPE_LIVE
+        if (imp.live_miss_hard_fail) {
+            if (err_out) *err_out = "amp-tape-live mid-sweep MISS after hook already fired (rerun with AMP_TAPE_LIVENESS=0)";
+            return false;
+        }
+#endif
         if (!op_handled && !drop_recorded) {
             record_drop(nd.op, g_out, nel, "incomplete input/aux capture on");
             if (imp.strict_unhandled) {
@@ -6114,7 +8402,13 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
         elem_arena.release(std::move(g_out));
     }
 
-    // Drain any remaining GPU-resident gradients to host when callers need out_grads or norm leaf hooks.
+    // Single end-of-sequence sync for all async GPU-tape kernels, then drain if caller requested host grads.
+    if (gpu_ready) {
+        if (!amp_polish_gpu_sync()) {
+            if (err_out) *err_out = "GPU tape final stream synchronization failed";
+            return false;
+        }
+    }
     if (gpu_ready && !gpu_grads.empty() && (materialize_out_grads || (imp.polish_mode && hooks.on_norm_weight))) {
         std::vector<const ggml_tensor *> keys;
         keys.reserve(gpu_grads.size());
@@ -6143,6 +8437,7 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
             if (w && ggml_is_vector(w) && imp.is_model_weight(w) && (int64_t) kv.second.size() == w->ne[0]) {
                 const std::string name = GraphInspector::canonical_tensor_name(w->name);
                 if (name.find("norm") != std::string::npos && name.find("bias") == std::string::npos) {
+                    imp.any_hook_fired_this_seq = true;
                     hooks.on_norm_weight(name, w, kv.second.data(), w->ne[0]);
                 }
             }
@@ -6537,6 +8832,312 @@ double amp_yaqa_sample_rademacher_grad_sparse(
     PortableRng rng(rng_seed);
     rademacher_scores(q.data(), ids.data(), dp.n, n_vocab, draws, inv_t_f, rng, gz_out);
     return std::max(0.0, ent);
+}
+
+double amp_yaqa_sample_margin_grad(
+        const float * logits,
+        int32_t n_vocab,
+        const AmpMarginGate & gate,
+        uint64_t rng_seed,
+        float * gz_out,
+        double * out_gate_sum,
+        float * out_p1) {
+    if (out_gate_sum) *out_gate_sum = 0.0;
+    if (out_p1) *out_p1 = 0.0f;
+    if (!logits || !gz_out || n_vocab < 2 || !std::isfinite(gate.sigma0) || !(gate.sigma0 > 1e-12)) return -1.0;
+
+    std::memset(gz_out, 0, (size_t) n_vocab * sizeof(float));
+
+    const int32_t k_rivals = std::clamp<int32_t>(gate.top_k, 1, std::min<int32_t>(AMP_MARGIN_GATE_MAX_K, n_vocab - 1));
+    const int32_t k_total  = k_rivals + 1;
+    int32_t top_id[AMP_MARGIN_GATE_MAX_K + 1];
+    float   top_z[AMP_MARGIN_GATE_MAX_K + 1];
+    int32_t n_keep = 0;
+
+    for (int32_t v = 0; v < n_vocab; ++v) {
+        const float z = logits[v];
+        if (!std::isfinite(z)) return -1.0;
+        if (n_keep < k_total || z > top_z[n_keep - 1]) {
+            int32_t pos = n_keep;
+            if (n_keep < k_total) {
+                ++n_keep;
+            } else {
+                pos = n_keep - 1;
+            }
+            while (pos > 0 && (z > top_z[pos - 1] || (z == top_z[pos - 1] && v < top_id[pos - 1]))) {
+                top_z[pos]  = top_z[pos - 1];
+                top_id[pos] = top_id[pos - 1];
+                --pos;
+            }
+            top_z[pos]  = z;
+            top_id[pos] = v;
+        }
+    }
+    if (n_keep < 2) return 0.0;
+
+    const double z0 = (double) top_z[0];
+    double se = 0.0;
+    for (int32_t v = 0; v < n_vocab; ++v) {
+        se += std::exp((double) logits[v] - z0);
+    }
+    const double p1 = 1.0 / std::max(se, 1.0);
+    if (out_p1) *out_p1 = (float) p1;
+
+    const double c = amp_smoothstep(gate.p_lo, gate.p_hi, p1);
+    if (!(c > 0.0)) return 0.0;
+
+    double a[AMP_MARGIN_GATE_MAX_K]{};
+    double sum_a = 0.0;
+    const int32_t nr = n_keep - 1;
+    for (int32_t j = 0; j < nr; ++j) {
+        const double m = z0 - (double) top_z[j + 1];
+        a[j] = amp_margin_gate_weight(p1, m, gate);
+        sum_a += a[j];
+    }
+    if (!(sum_a > 0.0)) return 0.0;
+
+    // Cap total rival weight at 2 * a_2 to prevent multi-rival union-bound overcounting.
+    const double cap_lim = 2.0 * a[0];
+    const double scale   = (sum_a > cap_lim) ? (cap_lim / sum_a) : 1.0;
+    const double eff_sum = sum_a * scale;
+    if (out_gate_sum) *out_gate_sum = eff_sum;
+
+    PortableRng rng(rng_seed);
+    double s0 = 0.0;
+    uint64_t bits = rng.next_u64();
+    for (int32_t j = 0; j < nr; ++j) {
+        const double wj = a[j] * scale;
+        if (!(wj > 0.0)) continue;
+        const double r = ((bits >> (j & 63)) & 1u) ? 1.0 : -1.0;
+        const double s = std::sqrt(wj) * r;
+        gz_out[top_id[j + 1]] = (float) (-s);
+        s0 += s;
+    }
+    gz_out[top_id[0]] = (float) s0;
+    return eff_sum;
+}
+
+static double weighted_median_pairs(std::vector<std::pair<double, double>> & vw) {
+    if (vw.empty()) return 0.0;
+    std::sort(vw.begin(), vw.end(), [](const auto & a, const auto & b) { return a.first < b.first; });
+    double w_tot = 0.0;
+    for (const auto & p : vw) w_tot += p.second;
+    if (!(w_tot > 0.0) || !std::isfinite(w_tot)) return 0.0;
+    const double half = 0.5 * w_tot;
+    double cum = 0.0;
+    for (const auto & p : vw) {
+        cum += p.second;
+        if (cum >= half) return p.first;
+    }
+    return vw.back().first;
+}
+
+uint64_t amp_yaqa_winsorize_margin_leverage(
+        AmpMarginLeverageCap & cap,
+        const float * G,
+        int64_t N,
+        int64_t M,
+        const double * two_a,
+        const double * fallback_two_a,
+        float * scale_out,
+        uint64_t * n_capped_out,
+        double * max_ratio_out) {
+    if (n_capped_out) *n_capped_out = 0;
+    if (max_ratio_out) *max_ratio_out = 1.0;
+    if (!G || !scale_out || N <= 0 || M <= 0) return 0;
+
+    std::vector<double> g2((size_t) N, 0.0);
+    for (int64_t t = 0; t < N; ++t) {
+        const float * gt = G + (size_t) t * (size_t) M;
+        double acc = 0.0;
+        for (int64_t r = 0; r < M; ++r) acc += (double) gt[r] * (double) gt[r];
+        g2[(size_t) t] = (std::isfinite(acc) && acc > 0.0) ? acc : 0.0;
+        scale_out[t]   = 1.0f;
+    }
+
+    double med_rho = 0.0;
+    if (cap.cap_mult > 1.0) {
+        std::vector<std::pair<double, double>> pool;
+        pool.reserve(cap.rho_ring.size() + (size_t) N);
+        pool.insert(pool.end(), cap.rho_ring.begin(), cap.rho_ring.end());
+        if (cap.rho_ring.size() < cap.tok_min_hist && two_a) {
+            for (int64_t t = 0; t < N; ++t) {
+                const double ga = two_a[t];
+                if (std::isfinite(ga) && ga > 0.0 && g2[(size_t) t] > 0.0) {
+                    const double fb = (fallback_two_a && std::isfinite(fallback_two_a[t]) && fallback_two_a[t] > 0.0)
+                        ? fallback_two_a[t] : 0.0;
+                    const double eff_ga = std::max(ga, fb);
+                    const double rho = g2[(size_t) t] / eff_ga;
+                    if (std::isfinite(rho) && rho > 0.0) {
+                        pool.emplace_back(rho, ga);
+                    }
+                }
+            }
+        }
+        med_rho = weighted_median_pairs(pool);
+    }
+
+    uint64_t n_capped = 0;
+    double max_ratio = 1.0;
+    const double rho_lim = cap.cap_mult * med_rho;
+    for (int64_t t = 0; t < N; ++t) {
+        const double gt2 = g2[(size_t) t];
+        if (!(gt2 > 0.0)) {
+            scale_out[t] = 0.0f;
+            continue;
+        }
+        cap.raw_trace_sum += gt2;
+        const double ga = (two_a && std::isfinite(two_a[t]) && two_a[t] > 0.0) ? two_a[t] : 0.0;
+        const double fb = (fallback_two_a && std::isfinite(fallback_two_a[t]) && fallback_two_a[t] > 0.0)
+            ? fallback_two_a[t] : 0.0;
+        // Cap against max(own_gate, future_gate) so tokens with a tiny nonzero own gate that carry
+        // upstream causal gradient from future fragile tokens are never falsely clipped.
+        const double eff_ga = std::max(ga, fb);
+        double mult = 1.0;
+        if (eff_ga > 0.0) {
+            double rho_eff = gt2 / eff_ga;
+            if (cap.cap_mult > 1.0 && med_rho > 0.0 && rho_eff > rho_lim) {
+                max_ratio = std::max(max_ratio, rho_eff / med_rho);
+                mult = rho_lim / rho_eff;
+                rho_eff = rho_lim;
+                ++n_capped;
+            }
+            // Only own-gate tokens (ga > 0) enter the gate-weighted median ring.
+            if (ga > 0.0 && cap.tok_window > 0 && std::isfinite(rho_eff) && rho_eff > 0.0) {
+                if (cap.rho_ring.size() < cap.tok_window) {
+                    cap.rho_ring.emplace_back(rho_eff, ga);
+                } else {
+                    cap.rho_ring[cap.ring_pos] = { rho_eff, ga };
+                    cap.ring_pos = (cap.ring_pos + 1) % cap.tok_window;
+                }
+            }
+        }
+        scale_out[t] = (float) mult;
+        const double ht = gt2 * mult;
+        cap.cap_trace_sum += ht;
+        cap.h_sum         += ht;
+        cap.h_sq_sum      += ht * ht;
+        cap.h_max          = std::max(cap.h_max, ht);
+    }
+    cap.n_capped += n_capped;
+    cap.max_ratio = std::max(cap.max_ratio, max_ratio);
+    if (n_capped_out) *n_capped_out = n_capped;
+    if (max_ratio_out) *max_ratio_out = max_ratio;
+    return n_capped;
+}
+
+void amp_yaqa_finalize_moe_flip_traces(
+        int64_t E,
+        const std::vector<double> & expert_flip_gx_acc,
+        const std::vector<double> & expert_kl_gx_acc,
+        const std::vector<uint64_t> & expert_flip_hits,
+        const std::vector<uint64_t> & expert_kl_hits,
+        double prior_weight,
+        int32_t n_kl_draws,
+        std::vector<float> & expert_margin_trace_out) {
+    if (E <= 0) {
+        expert_margin_trace_out.clear();
+        return;
+    }
+    expert_margin_trace_out.assign((size_t) E, 1.0f);
+
+    const double k_prior = std::max(0.0, prior_weight);
+    const double kl_div  = (double) std::max<int32_t>(1, n_kl_draws);
+
+    double total_flip_gx = 0.0;
+    double total_kl_gx   = 0.0;
+    uint64_t total_kl_hits = 0;
+    for (int64_t e = 0; e < E; ++e) {
+        const double fv = ((size_t) e < expert_flip_gx_acc.size() && std::isfinite(expert_flip_gx_acc[(size_t) e]))
+            ? std::max(0.0, expert_flip_gx_acc[(size_t) e]) : 0.0;
+        const double kv = ((size_t) e < expert_kl_gx_acc.size() && std::isfinite(expert_kl_gx_acc[(size_t) e]))
+            ? std::max(0.0, expert_kl_gx_acc[(size_t) e]) : 0.0;
+        total_flip_gx += fv;
+        total_kl_gx   += kv;
+        if ((size_t) e < expert_kl_hits.size()) total_kl_hits += expert_kl_hits[(size_t) e];
+    }
+    if (!(total_flip_gx > 1e-30) || !std::isfinite(total_flip_gx)) return;
+
+    const double mean_kl_per_hit = (total_kl_hits > 0u && total_kl_gx > 1e-30)
+        ? (total_kl_gx / (double) total_kl_hits)
+        : 1.0;
+    // ratio_layer = (layer flip trace per draw) / (layer KL trace per draw)
+    const double kl_per_draw = total_kl_gx / kl_div;
+    const double ratio_layer = (kl_per_draw > 1e-30 && std::isfinite(kl_per_draw))
+        ? (total_flip_gx / kl_per_draw)
+        : 1.0;
+
+    std::vector<double> shrunk((size_t) E, 0.0);
+    double w_sum = 0.0;
+    double wt_sum = 0.0;
+    for (int64_t e = 0; e < E; ++e) {
+        const uint64_t fh = ((size_t) e < expert_flip_hits.size()) ? expert_flip_hits[(size_t) e] : 0u;
+        const uint64_t kh = ((size_t) e < expert_kl_hits.size())   ? expert_kl_hits[(size_t) e]   : 0u;
+        const double fv = ((size_t) e < expert_flip_gx_acc.size() && std::isfinite(expert_flip_gx_acc[(size_t) e]))
+            ? std::max(0.0, expert_flip_gx_acc[(size_t) e]) : 0.0;
+        const double kv = ((size_t) e < expert_kl_gx_acc.size() && std::isfinite(expert_kl_gx_acc[(size_t) e]))
+            ? std::max(0.0, expert_kl_gx_acc[(size_t) e]) : 0.0;
+
+        const double kl_e   = (kh > 0u && kv > 0.0) ? (kv / (double) kh) : mean_kl_per_hit;
+        const double prior_e = ratio_layer * kl_e;
+        const double flip_e = (fh > 0u) ? (fv / (double) fh) : prior_e;
+        const double n_e    = (double) fh;
+        // Empirical-Bayes ratio shrinkage: cold experts shrink to ratio_layer * kl_e (not the layer mean).
+        const double val    = (n_e + k_prior > 0.0)
+            ? ((n_e * flip_e + k_prior * prior_e) / (n_e + k_prior))
+            : prior_e;
+        shrunk[(size_t) e] = (std::isfinite(val) && val > 0.0) ? val : 0.0;
+        const double weight = (fh > 0u) ? (double) fh : ((kh > 0u) ? ((double) kh / kl_div) : 0.0);
+        if (weight > 0.0) {
+            w_sum  += weight;
+            wt_sum += weight * shrunk[(size_t) e];
+        }
+    }
+    double norm_mean = (w_sum > 0.0 && wt_sum > 1e-30) ? (wt_sum / w_sum) : 0.0;
+    if (!(norm_mean > 1e-30)) {
+        double s = 0.0;
+        for (double v : shrunk) s += v;
+        norm_mean = s / (double) E;
+    }
+    if (!(norm_mean > 1e-30) || !std::isfinite(norm_mean)) return;
+    const double inv = 1.0 / norm_mean;
+    for (int64_t e = 0; e < E; ++e) {
+        const double v = shrunk[(size_t) e] * inv;
+        expert_margin_trace_out[(size_t) e] = (std::isfinite(v) && v >= 0.0) ? (float) v : 1.0f;
+    }
+}
+
+void amp_yaqa_effective_flip_cfg(const AmpYaqaOptions & opts, bool & flip_on_out, AmpMarginGate & gate_out) {
+    gate_out = opts.margin_gate;
+    flip_on_out = false;
+    if (!opts.flip_aware_force_off) {
+        flip_on_out = opts.flip_aware_cal;
+        if (!flip_on_out) {
+            if (const char * v = std::getenv("AMP_CAL_FLIP_AWARE")) {
+                if (v[0] == '1' || v[0] == 'y' || v[0] == 'Y' || v[0] == 't' || v[0] == 'T') {
+                    flip_on_out = true;
+                }
+            }
+        }
+    }
+    if (!opts.flip_sigma_cli_set) {
+        if (const char * s = std::getenv("AMP_CAL_FLIP_SIGMA")) {
+            char * endp = nullptr;
+            const double v = std::strtod(s, &endp);
+            if (endp != s && std::isfinite(v) && v > 1e-6) gate_out.sigma0 = v;
+        }
+    }
+    if (!opts.flip_nu_cli_set) {
+        if (const char * s = std::getenv("AMP_CAL_FLIP_NU")) {
+            char * endp = nullptr;
+            const double v = std::strtod(s, &endp);
+            if (endp != s && std::isfinite(v) && v > 0.5) gate_out.nu = v;
+        }
+    }
+    if (gate_out.p_lo > gate_out.p_hi) {
+        std::swap(gate_out.p_lo, gate_out.p_hi);
+    }
+    gate_out.top_k = std::clamp<int32_t>(gate_out.top_k, 1, AMP_MARGIN_GATE_MAX_K);
 }
 
 double AmpGradSpikeCap::compute_scale(double energy_per_tok) {
@@ -7172,6 +9773,8 @@ bool amp_yaqa_finalize_moe_shared_full_a(
 AmpYaqaReader::~AmpYaqaReader() { close(); }
 void AmpYaqaReader::close() {
     version_ = 0;
+    has_flip_aware_ = false;
+    margin_gate_ = AmpMarginGate{};
     path_.clear();
     toc_.clear();
     name_to_idx_.clear();
@@ -7181,6 +9784,187 @@ void AmpYaqaReader::close() {
     model_sha256_.fill(0u);
     ple_sha256_.fill(0u);
     toc_sha256_.fill(0u);
+}
+
+static bool finalize_yaqa_stream_v5_v6(
+        std::ofstream & ofs,
+        uint64_t toc_off,
+        uint64_t model_file_size,
+        const std::array<uint8_t, 32> & model_sha256,
+        uint64_t ple_file_size,
+        const std::array<uint8_t, 32> & ple_sha256,
+        const std::vector<AmpYaqaCkptTocEntry> & out_toc,
+        bool write_v6,
+        const AmpMarginGate * gate_opt) {
+    std::vector<char> toc_bytes;
+    auto push_bytes = [&](const void * src, size_t n) {
+        const size_t o = toc_bytes.size();
+        toc_bytes.resize(o + n);
+        std::memcpy(toc_bytes.data() + o, src, n);
+    };
+    for (const auto & e : out_toc) {
+        const uint32_t slen = (uint32_t) e.name.size();
+        push_bytes(&slen, 4);
+        if (slen > 0) push_bytes(e.name.data(), slen);
+        push_bytes(&e.M, 8);
+        push_bytes(&e.K, 8);
+        push_bytes(&e.E, 8);
+        push_bytes(&e.a_is_diag, 1);
+        push_bytes(&e.raw_trace, 8);
+        if (write_v6) {
+            push_bytes(&e.raw_flip_trace, 8);
+            push_bytes(&e.mean_w2, 8);
+        }
+        push_bytes(&e.off, 8);
+        push_bytes(&e.size, 8);
+        push_bytes(e.sha.data(), 32);
+    }
+    push_bytes(&ple_file_size, 8);
+    push_bytes(ple_sha256.data(), 32);
+    if (write_v6) {
+        const AmpMarginGate g = gate_opt ? *gate_opt : AmpMarginGate{};
+        push_bytes(&g.sigma0, 8);
+        push_bytes(&g.nu, 8);
+        push_bytes(&g.p_lo, 8);
+        push_bytes(&g.p_hi, 8);
+        push_bytes(&g.top_k, 4);
+        push_bytes(&g.m_cut_mult, 8);
+    }
+
+    ofs.write(toc_bytes.data(), (std::streamsize) toc_bytes.size());
+
+    YaqaFileHdr hdr{};
+    std::memcpy(hdr.magic, AMPYAQ_MAGIC, 8);
+    hdr.version         = write_v6 ? AMPYAQ_VERSION_V6 : AMPYAQ_VERSION_V5;
+    hdr.endian_magic    = AMPCAL_ENDIAN_LE;
+    hdr.model_file_size = model_file_size;
+    std::memcpy(hdr.model_sha256, model_sha256.data(), 32);
+    hdr.toc_off   = toc_off;
+    hdr.toc_size  = (uint64_t) toc_bytes.size();
+    hdr.toc_count = (uint64_t) out_toc.size();
+    Sha256 tsha;
+    tsha.update(toc_bytes.data(), toc_bytes.size());
+    const auto tdig = tsha.finish();
+    std::memcpy(hdr.toc_sha256, tdig.data(), 32);
+
+    ofs.seekp(0, std::ios::beg);
+    ofs.write(reinterpret_cast<const char *>(&hdr), sizeof(hdr));
+    ofs.flush();
+    return ofs.good();
+}
+
+bool amp_yaqa_write_factors_file(
+        const std::string & out_path,
+        uint64_t model_file_size,
+        const std::array<uint8_t, 32> & model_sha256,
+        uint64_t ple_file_size,
+        const std::array<uint8_t, 32> & ple_sha256,
+        const std::vector<AmpYaqaFactor> & factors,
+        bool write_v6,
+        const AmpMarginGate * gate_opt,
+        std::string * err) {
+    if (out_path.empty()) {
+        if (err) *err = "empty output .ampyaqa path";
+        return false;
+    }
+    const fs::path out_p(out_path);
+    const fs::path tmp_p = make_unique_tmp_path(out_p);
+    std::ofstream ofs(tmp_p, std::ios::binary | std::ios::trunc);
+    if (!ofs) {
+        if (err) *err = "cannot open temp .ampyaqa file: " + tmp_p.string();
+        return false;
+    }
+    YaqaFileHdr hdr{};
+    ofs.write(reinterpret_cast<const char *>(&hdr), sizeof(hdr));
+    uint64_t cursor = sizeof(hdr);
+
+    std::vector<AmpYaqaCkptTocEntry> out_toc;
+    out_toc.reserve(factors.size());
+    for (const auto & fac : factors) {
+        if (fac.tensor_name.empty() || fac.M <= 0 || fac.K <= 0 || fac.E < 1) {
+            ofs.close();
+            std::error_code ec; fs::remove(tmp_p, ec);
+            if (err) *err = "invalid factor dimensions for '" + fac.tensor_name + "'";
+            return false;
+        }
+        uint8_t mode_flag = 0u;
+        size_t expected_a = 0u;
+        if (fac.a_is_moe_shared_full) {
+            mode_flag = 3u;
+            expected_a = (size_t) fac.M * (size_t) (fac.M + 1) / 2u;
+        } else if (fac.a_is_moe_diag) {
+            mode_flag = 2u;
+            expected_a = (size_t) fac.E * (size_t) fac.M;
+        } else if (fac.a_is_diag) {
+            mode_flag = 1u;
+            expected_a = (size_t) fac.M;
+        } else {
+            mode_flag = 0u;
+            expected_a = (size_t) fac.M * (size_t) (fac.M + 1) / 2u;
+        }
+        if (fac.A_triu_f32.size() != expected_a) {
+            ofs.close();
+            std::error_code ec; fs::remove(tmp_p, ec);
+            if (err) *err = "A_triu_f32 size mismatch for '" + fac.tensor_name + "'";
+            return false;
+        }
+        const bool is_moe_mode = (mode_flag == 2u || mode_flag == 3u);
+        const size_t n_meta = is_moe_mode ? ((write_v6 ? 3u : 2u) * (size_t) fac.E) : 0u;
+        std::vector<float> a_out(expected_a + n_meta);
+        std::memcpy(a_out.data(), fac.A_triu_f32.data(), expected_a * sizeof(float));
+        if (is_moe_mode) {
+            for (size_t e = 0; e < (size_t) fac.E; ++e) {
+                a_out[expected_a + e] = (e < fac.expert_trace_f32.size()) ? fac.expert_trace_f32[e] : 1.0f;
+                a_out[expected_a + (size_t) fac.E + e] = (e < fac.expert_freq_f32.size()) ? fac.expert_freq_f32[e] : (1.0f / (float) fac.E);
+                if (write_v6) {
+                    a_out[expected_a + 2u * (size_t) fac.E + e] =
+                        (e < fac.expert_margin_trace_f32.size()) ? fac.expert_margin_trace_f32[e] : 1.0f;
+                }
+            }
+        }
+        const size_t expected_b = (size_t) fac.K * (size_t) (fac.K + 1) / 2u;
+        if (!fac.B_triu_f32.empty() && fac.B_triu_f32.size() != expected_b) {
+            ofs.close();
+            std::error_code ec; fs::remove(tmp_p, ec);
+            if (err) *err = "B_triu_f32 size mismatch for '" + fac.tensor_name + "'";
+            return false;
+        }
+        Sha256 sha;
+        sha.update(a_out.data(), a_out.size() * sizeof(float));
+        if (!fac.B_triu_f32.empty()) {
+            sha.update(fac.B_triu_f32.data(), fac.B_triu_f32.size() * sizeof(float));
+        }
+
+        AmpYaqaCkptTocEntry te;
+        te.name           = fac.tensor_name;
+        te.M              = fac.M;
+        te.K              = fac.K;
+        te.E              = fac.E;
+        te.a_is_diag      = mode_flag;
+        te.raw_trace      = (std::isfinite(fac.raw_trace) && fac.raw_trace >= 0.0) ? fac.raw_trace : 0.0;
+        te.raw_flip_trace = (std::isfinite(fac.raw_flip_trace) && fac.raw_flip_trace >= 0.0) ? fac.raw_flip_trace : 0.0;
+        te.mean_w2        = (std::isfinite(fac.mean_w2) && fac.mean_w2 >= 0.0) ? fac.mean_w2 : 0.0;
+        te.off            = cursor;
+        te.size           = (uint64_t) (a_out.size() + fac.B_triu_f32.size()) * sizeof(float);
+        te.sha            = sha.finish();
+
+        ofs.write(reinterpret_cast<const char *>(a_out.data()), (std::streamsize) (a_out.size() * sizeof(float)));
+        if (!fac.B_triu_f32.empty()) {
+            ofs.write(reinterpret_cast<const char *>(fac.B_triu_f32.data()), (std::streamsize) (fac.B_triu_f32.size() * sizeof(float)));
+        }
+        cursor += te.size;
+        out_toc.push_back(std::move(te));
+    }
+
+    const bool ok_w = finalize_yaqa_stream_v5_v6(
+        ofs, cursor, model_file_size, model_sha256, ple_file_size, ple_sha256, out_toc, write_v6, gate_opt);
+    ofs.close();
+    if (!ok_w || !atomic_replace_file(tmp_p, out_p)) {
+        std::error_code ec; fs::remove(tmp_p, ec);
+        if (err) *err = "failed finalizing .ampyaqa file: " + out_path;
+        return false;
+    }
+    return true;
 }
 
 bool AmpYaqaReader::open(const std::string & path, std::string * err) {
@@ -7252,15 +10036,23 @@ bool AmpYaqaReader::open(const std::string & path, std::string * err) {
         } else {
             e.raw_trace = 0.0;
         }
+        if (hdr.version >= AMPYAQ_VERSION_V6) {
+            if (!rd(&e.raw_flip_trace, 8) || !rd(&e.mean_w2, 8)) return false;
+        } else {
+            e.raw_flip_trace = 0.0;
+            e.mean_w2        = 0.0;
+        }
         if (!rd(&e.file_off, 8) || !rd(&e.byte_size, 8) || !rd(e.sha256.data(), 32)) {
             return false;
         }
         if (e.M <= 0 || e.K <= 0 || e.M > AMPCAL_MAX_K || e.K > AMPCAL_MAX_K ||
             e.E < 1 || e.E > AMPCAL_MAX_EXPS || e.a_is_diag > 3u ||
             (hdr.version == AMPYAQ_VERSION_V1 && e.a_is_diag > 1u) ||
-            (hdr.version < AMPYAQ_VERSION && e.a_is_diag > 2u) ||
+            (hdr.version < AMPYAQ_VERSION_V5 && e.a_is_diag > 2u) ||
             (e.a_is_diag == 0u && e.E != 1) ||
             !std::isfinite(e.raw_trace) || e.raw_trace < 0.0 ||
+            !std::isfinite(e.raw_flip_trace) || e.raw_flip_trace < 0.0 ||
+            !std::isfinite(e.mean_w2) || e.mean_w2 < 0.0 ||
             e.file_off < sizeof(YaqaFileHdr) || e.byte_size > file_size_ ||
             e.file_off > file_size_ - e.byte_size ||
             e.file_off + e.byte_size > hdr.toc_off) {
@@ -7271,7 +10063,10 @@ bool AmpYaqaReader::open(const std::string & path, std::string * err) {
             : ((e.a_is_diag == 2u)
                 ? ((size_t) e.E * (size_t) e.M)
                 : ((e.a_is_diag == 1u) ? (size_t) e.M : ((size_t) e.M * (size_t) (e.M + 1) / 2u)));
-        const size_t n_meta_e = (hdr.version >= AMPYAQ_VERSION_V3 && (e.a_is_diag == 2u || e.a_is_diag == 3u)) ? (2u * (size_t) e.E) : 0u;
+        const size_t n_meta_e = (e.a_is_diag == 2u || e.a_is_diag == 3u)
+            ? ((hdr.version >= AMPYAQ_VERSION_V6) ? (3u * (size_t) e.E)
+               : ((hdr.version >= AMPYAQ_VERSION_V3) ? (2u * (size_t) e.E) : 0u))
+            : 0u;
         const uint64_t a_bytes_e = (uint64_t) (n_a_e + n_meta_e) * sizeof(float);
         e.has_b = (e.byte_size > a_bytes_e);
         if (!name_to_idx_.emplace(e.name, toc_.size()).second) return false;
@@ -7282,6 +10077,25 @@ bool AmpYaqaReader::open(const std::string & path, std::string * err) {
     } else {
         ple_file_size_ = 0;
         ple_sha256_.fill(0u);
+    }
+    if (hdr.version >= AMPYAQ_VERSION_V6) {
+        AmpMarginGate g{};
+        if (!rd(&g.sigma0, 8) || !rd(&g.nu, 8) || !rd(&g.p_lo, 8) || !rd(&g.p_hi, 8) ||
+            !rd(&g.top_k, 4) || !rd(&g.m_cut_mult, 8)) {
+            return false;
+        }
+        if (!std::isfinite(g.sigma0) || !(g.sigma0 > 0.0) || !std::isfinite(g.nu) || !(g.nu > 0.0) ||
+            !std::isfinite(g.p_lo) || !std::isfinite(g.p_hi) ||
+            g.p_lo < 0.0 || g.p_hi > 1.0 || g.p_lo > g.p_hi ||
+            g.top_k < 1 || g.top_k > AMP_MARGIN_GATE_MAX_K ||
+            !std::isfinite(g.m_cut_mult) || g.m_cut_mult < 0.0) {
+            return false;
+        }
+        margin_gate_    = g;
+        has_flip_aware_ = true;
+    } else {
+        margin_gate_    = AmpMarginGate{};
+        has_flip_aware_ = false;
     }
     if (p != end) return false;
 
@@ -7339,6 +10153,18 @@ double AmpYaqaReader::tensor_raw_trace(const std::string & name) const {
     return toc_[it->second].raw_trace;
 }
 
+double AmpYaqaReader::tensor_raw_flip_trace(const std::string & name) const {
+    auto it = name_to_idx_.find(name);
+    if (it == name_to_idx_.end()) return 0.0;
+    return toc_[it->second].raw_flip_trace;
+}
+
+double AmpYaqaReader::tensor_mean_w2(const std::string & name) const {
+    auto it = name_to_idx_.find(name);
+    if (it == name_to_idx_.end()) return 0.0;
+    return toc_[it->second].mean_w2;
+}
+
 std::vector<std::string> AmpYaqaReader::tensor_names() const {
     std::vector<std::string> out;
     out.reserve(toc_.size());
@@ -7376,7 +10202,10 @@ bool AmpYaqaReader::load_factor(const std::string & name, AmpYaqaFactor & out, s
         : ((e.a_is_diag == 2u)
             ? ((size_t) e.E * (size_t) e.M)
             : ((e.a_is_diag == 1u) ? (size_t) e.M : ((size_t) e.M * (size_t) (e.M + 1) / 2u)));
-    const size_t n_moe_meta = (version_ >= AMPYAQ_VERSION_V3 && (e.a_is_diag == 2u || e.a_is_diag == 3u)) ? (2u * (size_t) e.E) : 0u;
+    const size_t n_moe_meta = (e.a_is_diag == 2u || e.a_is_diag == 3u)
+        ? ((version_ >= AMPYAQ_VERSION_V6) ? (3u * (size_t) e.E)
+           : ((version_ >= AMPYAQ_VERSION_V3) ? (2u * (size_t) e.E) : 0u))
+        : 0u;
     const size_t n_a_tot = n_a + n_moe_meta;
     const size_t n_b = (size_t) e.K * (size_t) (e.K + 1) / 2u;
     const size_t expect_ab = (n_a_tot + n_b) * sizeof(float);
@@ -7392,7 +10221,9 @@ bool AmpYaqaReader::load_factor(const std::string & name, AmpYaqaFactor & out, s
     out.a_is_diag            = (e.a_is_diag == 1u || e.a_is_diag == 2u);
     out.a_is_moe_diag        = (e.a_is_diag == 2u);
     out.a_is_moe_shared_full = (e.a_is_diag == 3u);
-    out.raw_trace     = e.raw_trace;
+    out.raw_trace            = e.raw_trace;
+    out.raw_flip_trace       = e.raw_flip_trace;
+    out.mean_w2              = e.mean_w2;
     out.A_triu_f32.resize(n_a);
     std::memcpy(out.A_triu_f32.data(), raw.data(), n_a * sizeof(float));
     if (n_moe_meta > 0u) {
@@ -7400,9 +10231,22 @@ bool AmpYaqaReader::load_factor(const std::string & name, AmpYaqaFactor & out, s
         out.expert_freq_f32.resize((size_t) e.E);
         std::memcpy(out.expert_trace_f32.data(), raw.data() + n_a * sizeof(float), (size_t) e.E * sizeof(float));
         std::memcpy(out.expert_freq_f32.data(), raw.data() + (n_a + (size_t) e.E) * sizeof(float), (size_t) e.E * sizeof(float));
+        if (version_ >= AMPYAQ_VERSION_V6) {
+            out.expert_margin_trace_f32.resize((size_t) e.E);
+            std::memcpy(out.expert_margin_trace_f32.data(), raw.data() + (n_a + 2u * (size_t) e.E) * sizeof(float), (size_t) e.E * sizeof(float));
+            for (float v : out.expert_margin_trace_f32) {
+                if (!std::isfinite(v) || v < 0.0f) {
+                    if (err) *err = "invalid expert_margin_trace_f32 in YAQA factor " + name;
+                    return false;
+                }
+            }
+        } else {
+            out.expert_margin_trace_f32.clear();
+        }
     } else {
         out.expert_trace_f32.clear();
         out.expert_freq_f32.clear();
+        out.expert_margin_trace_f32.clear();
     }
     if (raw.size() == expect_ab) {
         out.B_triu_f32.resize(n_b);
@@ -7445,7 +10289,7 @@ std::string amp_compute_yaqa_cache_hex(
         const std::array<uint8_t, 32> & cal_toc_sha,
         const AmpYaqaOptions & opts) {
     Sha256 ysha;
-    ysha.update_str("amp-autoyaqa-v9");
+    ysha.update_str("amp-autoyaqa-v11");
     ysha.update(model_sha.data(), 32);
     ysha.update(cal_toc_sha.data(), 32);
     if (!opts.ple_path.empty()) {
@@ -7521,6 +10365,21 @@ std::string amp_compute_yaqa_cache_hex(
     }
     if (opts.tmask) {
         ysha.update_str("tmask-v1:"); // EXTREV-MTOKLOSS: only hashed when on, so flag-off keys are unchanged
+    }
+    {
+        bool flip_on = false;
+        AmpMarginGate fg{};
+        amp_yaqa_effective_flip_cfg(opts, flip_on, fg);
+        if (flip_on) {
+            // Hashed ONLY when flip_aware_cal is ON so flag-OFF cache keys stay bit-identical.
+            ysha.update_str("flip-aware-v1:");
+            ysha.update_pod(fg.sigma0);
+            ysha.update_pod(fg.nu);
+            ysha.update_pod(fg.p_lo);
+            ysha.update_pod(fg.p_hi);
+            ysha.update_pod(fg.top_k);
+            ysha.update_pod(fg.m_cut_mult);
+        }
     }
     ysha.update_str(amp_yaqa_collect_tag(amp_yaqa_collect_cfg(opts)));
     return Sha256::to_hex(ysha.finish());
@@ -7647,7 +10506,7 @@ static void weighted_syrk_f64_cpu(
 }
 
 static constexpr char     kYaqaCkptMagic[8] = { 'Y','A','Q','C','K','P','T','1' };
-static constexpr uint32_t kYaqaCkptVersion  = 2u; // 2: the number of finished layers
+static constexpr uint32_t kYaqaCkptVersion  = 3u; // 3: adds raw_flip_trace per TOC entry (v2 still readable)
 
 static void ckpt_push(std::vector<uint8_t> & buf, const void * p, size_t n) {
     const size_t o = buf.size();
@@ -7691,6 +10550,12 @@ bool amp_yaqa_ckpt_save_atomic(const std::string & ckpt_path, const AmpYaqaCkptS
     if (n_neff > 0) ckpt_push(payload, st.tok_n_eff_all.data(), (size_t) n_neff * sizeof(double));
     const uint64_t n_toc = (uint64_t) st.toc.size();
     ckpt_push(payload, &n_toc, 8);
+    bool has_any_flip_meta = false;
+    for (const auto & e : st.toc) {
+        if (e.raw_flip_trace > 0.0 || e.mean_w2 > 0.0) { has_any_flip_meta = true; break; }
+    }
+    // Emit legacy v2 bytes when no flip metadata is present so flag-OFF checkpoints stay byte-identical and backward compatible.
+    const uint32_t write_ckpt_ver = has_any_flip_meta ? kYaqaCkptVersion : 2u;
     for (const auto & e : st.toc) {
         const uint32_t nl = (uint32_t) e.name.size();
         ckpt_push(payload, &nl, 4);
@@ -7700,6 +10565,10 @@ bool amp_yaqa_ckpt_save_atomic(const std::string & ckpt_path, const AmpYaqaCkptS
         ckpt_push(payload, &e.E, 8);
         ckpt_push(payload, &e.a_is_diag, 1);
         ckpt_push(payload, &e.raw_trace, 8);
+        if (write_ckpt_ver >= 3u) {
+            ckpt_push(payload, &e.raw_flip_trace, 8);
+            ckpt_push(payload, &e.mean_w2, 8);
+        }
         ckpt_push(payload, &e.off, 8);
         ckpt_push(payload, &e.size, 8);
         ckpt_push(payload, e.sha.data(), 32);
@@ -7718,7 +10587,7 @@ bool amp_yaqa_ckpt_save_atomic(const std::string & ckpt_path, const AmpYaqaCkptS
         return false;
     }
     bool ok = (std::fwrite(kYaqaCkptMagic, 1, 8, f) == 8) &&
-              (std::fwrite(&kYaqaCkptVersion, 4, 1, f) == 1) &&
+              (std::fwrite(&write_ckpt_ver, 4, 1, f) == 1) &&
               (std::fwrite(&pay_sz, 8, 1, f) == 1) &&
               (std::fwrite(dig.data(), 1, 32, f) == 32) &&
               (payload.empty() || std::fwrite(payload.data(), 1, payload.size(), f) == payload.size()) &&
@@ -7759,7 +10628,7 @@ bool amp_yaqa_ckpt_load(
     ifs.read(reinterpret_cast<char *>(&ver), 4);
     ifs.read(reinterpret_cast<char *>(&pay_sz), 8);
     ifs.read(reinterpret_cast<char *>(want_dig.data()), 32);
-    if (!ifs.good() || std::memcmp(magic, kYaqaCkptMagic, 8) != 0 || ver != kYaqaCkptVersion ||
+    if (!ifs.good() || std::memcmp(magic, kYaqaCkptMagic, 8) != 0 || (ver != 2u && ver != kYaqaCkptVersion) ||
         (uint64_t) fsz != 52u + pay_sz || pay_sz > (512ULL << 20)) {
         if (err) *err = "YAQA checkpoint magic/version/size mismatch";
         return false;
@@ -7835,9 +10704,13 @@ bool amp_yaqa_ckpt_load(
             !ckpt_pop(payload.data(), payload.size(), pos, &e.E, 8) ||
             !ckpt_pop(payload.data(), payload.size(), pos, &e.a_is_diag, 1) ||
             !ckpt_pop(payload.data(), payload.size(), pos, &e.raw_trace, 8) ||
+            (ver >= 3u && (!ckpt_pop(payload.data(), payload.size(), pos, &e.raw_flip_trace, 8) ||
+                           !ckpt_pop(payload.data(), payload.size(), pos, &e.mean_w2, 8))) ||
             !ckpt_pop(payload.data(), payload.size(), pos, &e.off, 8) ||
             !ckpt_pop(payload.data(), payload.size(), pos, &e.size, 8) ||
-            !ckpt_pop(payload.data(), payload.size(), pos, e.sha.data(), 32)) {
+            !ckpt_pop(payload.data(), payload.size(), pos, e.sha.data(), 32) ||
+            !std::isfinite(e.raw_flip_trace) || e.raw_flip_trace < 0.0 ||
+            !std::isfinite(e.mean_w2) || e.mean_w2 < 0.0) {
             if (err) *err = "YAQA checkpoint corrupt toc entry";
             return false;
         }
@@ -7867,6 +10740,17 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
     const auto t0 = std::chrono::steady_clock::now();
     const bool trace_only = opts.trace_only;
     const bool write_yaqa_file = !opts.out_path.empty();
+
+    bool eff_flip_aware = false;
+    AmpMarginGate eff_margin_gate{};
+    amp_yaqa_effective_flip_cfg(opts, eff_flip_aware, eff_margin_gate);
+    if (trace_only && !opts.flip_aware_cal) {
+        eff_flip_aware = false;
+    }
+    if (eff_flip_aware && opts.level == AMP_YAQA_SEQ) {
+        sum.error_msg = "--flip-aware-cal requires --yaqa-level token (seq-level trace normalization is incompatible with per-token margin draws)";
+        return sum;
+    }
 
     if (opts.model_path.empty()) {
         sum.error_msg = "model_path is required for YAQA";
@@ -8102,10 +10986,18 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
         }
     }
 
-    const int32_t yaqa_draws = std::clamp<int32_t>(opts.yaqa_draws, 1, 8);
+    const int32_t base_yaqa_draws = std::clamp<int32_t>(opts.yaqa_draws, 1, 8);
+    const int32_t yaqa_draws      = eff_flip_aware ? std::max<int32_t>(2, base_yaqa_draws) : base_yaqa_draws;
+    const int32_t n_kl_draws      = eff_flip_aware ? (yaqa_draws - 1) : yaqa_draws;
+    const int32_t flip_draw_idx   = eff_flip_aware ? (yaqa_draws - 1) : -1;
     const AmpYaqaCollectCfg ccfg = amp_yaqa_collect_cfg(opts);
     printf("[amp-yaqa] Collector: %s%s\n", amp_yaqa_collect_tag(ccfg).c_str(),
            opts.level == AMP_YAQA_TOKEN ? "" : " (seq level: legacy weights and whole-sequence cap)");
+    if (eff_flip_aware) {
+        printf("[amp-yaqa] Flip-aware calibration ON: kl_draws=%d flip_draw_idx=%d gate(sigma0=%.3f nu=%.2f p=[%.2f,%.2f] top_k=%d m_cut=%.2f)\n",
+               n_kl_draws, flip_draw_idx, eff_margin_gate.sigma0, eff_margin_gate.nu,
+               eff_margin_gate.p_lo, eff_margin_gate.p_hi, eff_margin_gate.top_k, eff_margin_gate.m_cut_mult);
+    }
     printf("[amp-yaqa] Loading '%s' (splits=%zu%s%s, ngl=%d, level=%s, mode=%s, iters=%d, tokens=%lld, seq=%d, draws=%d, moe_diag=%s, gdn_grad=%s, active=%zu tensors)...\n",
            opts.model_path.c_str(),
            model_src.split_paths.size(),
@@ -8300,6 +11192,7 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
 
     AmpReverseTape tape;
     tape.set_allowed_weights(allowed_names);
+    tape.set_copy_free_tape(false); // autoyaqa has not been verified with copy-free tape yet
     tape.set_use_cuda(!opts.cpu_only);
     tape.set_n_threads(nt);
     tape.set_n_vocab(llama_vocab_n_tokens(vocab));
@@ -8448,6 +11341,9 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
     int32_t start_slice = 0;
     double worst_rel = 0.0;
     std::vector<double> tok_n_eff_all;
+    std::vector<double> flip_n_eff_all;
+    double flip_gate_mass_sum[4] = { 0.0, 0.0, 0.0, 0.0 }; // <0.90, [0.90,0.99), [0.99,0.999), >=0.999
+    bool flip_gate_mass_recorded = false;
 
     if (use_ckpt && !ckpt_cfg_hex.empty() && fs::exists(ckpt_p) && fs::exists(tmp_p)) {
         AmpYaqaCkptState cst;
@@ -8532,6 +11428,10 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
             std::vector<double>   expert_trace_acc; // [E] per-expert scalar sum ws * ||g_s||^2 (v5 shared full A)
             std::vector<float>    expert_trace_f32; // [E]
             std::vector<float>    expert_freq_f32;  // [E]
+            std::vector<double>   expert_kl_gx_acc;        // [E] per-expert KL sum ||g||^2 ||x||^2 (for EB ratio prior)
+            std::vector<double>   expert_flip_trace_acc;   // [E] per-expert flip sum scale*||g_flip||^2 ||x||^2
+            std::vector<uint64_t> expert_flip_hits;        // [E] per-expert Draw-1 slice hits
+            std::vector<float>    expert_margin_trace_f32; // [E] EB ratio-shrunk per-expert margin trace (v6)
             std::vector<float>    A_cur_f32; // Cached FP32 copy refreshed once per pass for GPU GEMM
             std::vector<float>    B_cur_f32;
             std::vector<float>    B_diag_norm_f32; // [K] or [E*K] normalized diag input Hessian from .ampcal (or 1.0 isotropic)
@@ -8544,6 +11444,9 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
             double                b_raw_mean           = 1.0;
             double                emp_fisher_trace_sum = 0.0;
             double                raw_trace            = 0.0;
+            double                emp_flip_trace_sum   = 0.0;
+            double                raw_flip_trace       = 0.0;
+            uint64_t              flip_hits            = 0;
             double                rel_a = 0.0, rel_b = 0.0;
             double                grad_norm_sq         = 0.0;
             uint64_t              hits                 = 0;
@@ -8554,6 +11457,7 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
             bool                  b_gpu_acc_disabled   = false;
             AmpGradSpikeCap       spike_cap; // whole-sequence cap (seq level, ALS passes, or per-token cap off)
             AmpGradSpikeCap       tok_cap;   // per-token winsorizer (token level single pass and pass 0)
+            AmpMarginLeverageCap  flip_cap;  // dedicated leverage winsorizer for Draw-1 margin stream (NEVER uses 16x median energy cap)
             std::shared_ptr<const std::vector<float>> Yt_inv; // [K*K] (L^-1)^T of the damped mean-1 input factor
         };
         // Weight mode inv: one inverse factor per .ampcal group (tensors sharing an input share it).
@@ -8689,8 +11593,14 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
             ts.expert_w_sum.assign((size_t) ts.E, 0.0);
             ts.expert_w2_sum.assign((size_t) ts.E, 0.0);
             if (ts.a_is_moe_shared_full) ts.expert_trace_acc.assign((size_t) ts.E, 0.0);
+            if (eff_flip_aware && ts.is_moe) {
+                ts.expert_kl_gx_acc.assign((size_t) ts.E, 0.0);
+                ts.expert_flip_trace_acc.assign((size_t) ts.E, 0.0);
+                ts.expert_flip_hits.assign((size_t) ts.E, 0u);
+            }
             ts.spike_cap.cap_mult = opts.spike_cap_mult;
             ts.tok_cap.cap_mult   = ccfg.tok_cap;
+            ts.flip_cap.cap_mult  = (ccfg.tok_cap > 1.0) ? ccfg.tok_cap : 16.0;
 
             if (trace_only) {
                 ts.single_pass_only = true;
@@ -8913,6 +11823,25 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                 return true;
             };
 
+            const int32_t pass_draws = (eff_flip_aware && pass > 0) ? n_kl_draws : yaqa_draws;
+            const bool record_gate_mass_this_pass = eff_flip_aware && pass == 0 && !flip_gate_mass_recorded;
+            std::vector<double> seq_gate_2a((size_t) seq_len, 0.0);
+            std::vector<float>  seq_p1((size_t) seq_len, 0.0f);
+            std::vector<double> seq_future_max_2a((size_t) seq_len, 0.0);
+            bool                seq_future_ready = false;
+            int32_t             cur_draw_idx     = 0;
+            std::vector<int32_t> cur_moe_tok_ids;
+
+            auto ensure_seq_future_max = [&]() {
+                if (seq_future_ready) return;
+                double running_max = 0.0;
+                for (int32_t t = seq_len - 1; t >= 0; --t) {
+                    seq_future_max_2a[(size_t) t] = running_max;
+                    if (seq_gate_2a[(size_t) t] > running_max) running_max = seq_gate_2a[(size_t) t];
+                }
+                seq_future_ready = true;
+            };
+
             for (int64_t sq = 0; sq < n_seqs; ++sq) {
                 const DepthWin * dwin = depth_wins.empty() ? nullptr : &depth_wins[(size_t) sq];
                 const size_t avail_n = all_toks.size();
@@ -8950,12 +11879,30 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                                               ((uint64_t) (sq + 1) * 0x9E3779B97F4A7C15ULL) ^
                                               ((uint64_t) (t + 1) * 0xBF58476D1CE4E5B9ULL) ^
                                               ((uint64_t) (draw_idx + 1) * 0x94D049BB133111EBULL);
+                    const bool is_flip_draw = eff_flip_aware && (draw_idx == flip_draw_idx);
                     if (opts.tmask) {
                         const uint8_t is_tgt = dwin ? depth_docs_lmask[dwin->doc][(size_t) dwin->start + (size_t) t]
                                                     : tm_lmask[(base_off + (size_t) t) % avail_n];
                         if (!is_tgt) {
                             std::fill(gz_out, gz_out + n_vocab, 0.0f);
+                            if (is_flip_draw && t >= 0 && t < seq_len) {
+                                seq_gate_2a[(size_t) t] = 0.0;
+                                seq_p1[(size_t) t]      = 0.0f;
+                            }
                             return 0.0;
+                        }
+                        if (is_flip_draw) {
+                            double gsum = 0.0;
+                            float p1_v = 0.0f;
+                            const double lt = amp_yaqa_sample_margin_grad(logits, n_vocab, eff_margin_gate, rng_seed, gz_out, &gsum, &p1_v);
+                            if (lt >= 0.0) {
+                                for (int32_t v = 0; v < n_vocab; ++v) gz_out[v] *= tm_gscale;
+                                if (t >= 0 && t < seq_len) {
+                                    seq_gate_2a[(size_t) t] = 2.0 * gsum * (double) tm_gscale * (double) tm_gscale;
+                                    seq_p1[(size_t) t]      = p1_v;
+                                }
+                            }
+                            return lt;
                         }
                         const double lt = sample_score(logits, n_vocab, rng_seed, gz_out);
                         if (lt >= 0.0) {
@@ -8963,10 +11910,30 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                         }
                         return lt;
                     }
+                    if (is_flip_draw) {
+                        double gsum = 0.0;
+                        float p1_v = 0.0f;
+                        const double lt = amp_yaqa_sample_margin_grad(logits, n_vocab, eff_margin_gate, rng_seed, gz_out, &gsum, &p1_v);
+                        if (lt >= 0.0 && t >= 0 && t < seq_len) {
+                            seq_gate_2a[(size_t) t] = 2.0 * gsum;
+                            seq_p1[(size_t) t]      = p1_v;
+                        }
+                        return lt;
+                    }
                     return sample_score(logits, n_vocab, rng_seed, gz_out);
                 };
 
                 AmpBackwardHooks hooks;
+                if (eff_flip_aware) {
+                    hooks.on_draw_begin = [&](int32_t draw_idx) {
+                        cur_draw_idx     = draw_idx;
+                        seq_future_ready = false;
+                        cur_moe_tok_ids.clear();
+                    };
+                    hooks.on_moe_slot_tokens = [&](const int32_t * tok_ids, int64_t ns) {
+                        cur_moe_tok_ids.assign(tok_ids, tok_ids + ns);
+                    };
+                }
                 hooks.on_linear = [&](const std::string & wname, const ggml_tensor * w_tensor,
                                       const float * X, const float *, const float * G_raw,
                                       int64_t T, int64_t M, int64_t K) {
@@ -8975,6 +11942,32 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                     auto & ts = it->second;
                     if (ts.is_moe || ts.M != M || ts.K != K || !X || !G_raw) return;
                     if (ts.single_pass_only && pass > 0) return;
+                    if (eff_flip_aware && !ts.have_mean_w2 && w_tensor) {
+                        ts.mean_w2 = compute_tensor_mean_w2(w_tensor);
+                        ts.have_mean_w2 = true;
+                    }
+                    if (eff_flip_aware && cur_draw_idx == flip_draw_idx) {
+                        if (pass != 0) return;
+                        ts.flip_hits += 1u;
+                        ensure_seq_future_max();
+                        const double * two_a_ptr = (T == seq_len) ? seq_gate_2a.data() : nullptr;
+                        const double * fb_ptr    = (T == seq_len) ? seq_future_max_2a.data() : nullptr;
+                        std::vector<float> scale_t((size_t) T, 1.0f);
+                        (void) amp_yaqa_winsorize_margin_leverage(ts.flip_cap, G_raw, T, M, two_a_ptr, fb_ptr, scale_t.data());
+                        double emp_flip = 0.0;
+                        for (int64_t t = 0; t < T; ++t) {
+                            const double sc = (double) scale_t[(size_t) t];
+                            if (!(sc > 0.0)) continue;
+                            const float * gt = G_raw + (size_t) t * (size_t) M;
+                            const float * xt = X + (size_t) t * (size_t) K;
+                            double g2t = 0.0, x2t = 0.0;
+                            for (int64_t r = 0; r < M; ++r) g2t += (double) gt[r] * (double) gt[r];
+                            for (int64_t c = 0; c < K; ++c) x2t += (double) xt[c] * (double) xt[c];
+                            emp_flip += sc * g2t * x2t;
+                        }
+                        ts.emp_flip_trace_sum += emp_flip;
+                        return;
+                    }
                     ts.hits += 1u;
                     if (trace_only) {
                         if (!ts.have_mean_w2 && w_tensor) {
@@ -9148,6 +12141,48 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                     auto & ts = it->second;
                     if (!ts.is_moe || ts.M != M || ts.K != K || expert_idx < 0 || expert_idx >= ts.E || ns <= 0 || !X_ex || !G_ex_raw) return;
                     if (ts.single_pass_only && pass > 0) return;
+                    if (eff_flip_aware && !ts.have_mean_w2 && w_tensor) {
+                        ts.mean_w2 = compute_tensor_mean_w2(w_tensor);
+                        ts.have_mean_w2 = true;
+                    }
+                    if (eff_flip_aware && cur_draw_idx == flip_draw_idx) {
+                        if (pass != 0) return;
+                        ts.flip_hits += (uint64_t) ns;
+                        ts.expert_flip_hits[(size_t) expert_idx] += (uint64_t) ns;
+                        ensure_seq_future_max();
+                        std::vector<double> slice_2a((size_t) ns, 0.0);
+                        std::vector<double> slice_fb((size_t) ns, 0.0);
+                        const bool have_tok_ids = ((int64_t) cur_moe_tok_ids.size() == ns);
+                        if (have_tok_ids) {
+                            for (int64_t s = 0; s < ns; ++s) {
+                                const int32_t tid = cur_moe_tok_ids[(size_t) s];
+                                if (tid >= 0 && tid < seq_len) {
+                                    slice_2a[(size_t) s] = seq_gate_2a[(size_t) tid];
+                                    slice_fb[(size_t) s] = seq_future_max_2a[(size_t) tid];
+                                }
+                            }
+                        }
+                        std::vector<float> scale_s((size_t) ns, 1.0f);
+                        (void) amp_yaqa_winsorize_margin_leverage(
+                            ts.flip_cap, G_ex_raw, ns, M,
+                            have_tok_ids ? slice_2a.data() : nullptr,
+                            have_tok_ids ? slice_fb.data() : nullptr,
+                            scale_s.data());
+                        double emp_flip_e = 0.0;
+                        for (int64_t s = 0; s < ns; ++s) {
+                            const double sc = (double) scale_s[(size_t) s];
+                            if (!(sc > 0.0)) continue;
+                            const float * gs = G_ex_raw + (size_t) s * (size_t) M;
+                            const float * xs = X_ex + (size_t) s * (size_t) K;
+                            double g2s = 0.0, x2s = 0.0;
+                            for (int64_t r = 0; r < M; ++r) g2s += (double) gs[r] * (double) gs[r];
+                            for (int64_t c = 0; c < K; ++c) x2s += (double) xs[c] * (double) xs[c];
+                            emp_flip_e += sc * g2s * x2s;
+                        }
+                        ts.emp_flip_trace_sum += emp_flip_e;
+                        ts.expert_flip_trace_acc[(size_t) expert_idx] += emp_flip_e;
+                        return;
+                    }
                     ts.hits += (uint64_t) ns;
                     ts.expert_hits[(size_t) expert_idx] += (uint64_t) ns;
                     ts.expert_seq_hits[(size_t) expert_idx] += 1u;
@@ -9171,6 +12206,7 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                             }
                             ts.grad_norm_sq += g2_sum;
                             ts.emp_fisher_trace_sum += emp_tr;
+                            if (eff_flip_aware) ts.expert_kl_gx_acc[(size_t) expert_idx] += emp_tr;
                         }
                         return;
                     }
@@ -9197,7 +12233,13 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                         std::vector<float> w_f32 = w_raw;
                         // Cap off (<= 1) leaves w unchanged and only records the n_eff / top1 diagnostics.
                         (void) amp_yaqa_winsorize_tok_weights(ts.tok_cap, G_ex, ns, M, w_f32.data());
-                        if (pass == 0) pass0_stats(ts, G_ex, X_ex, ns, M, K, &w_raw, &w_f32);
+                        if (pass == 0) {
+                            const double prev_tr = ts.emp_fisher_trace_sum;
+                            pass0_stats(ts, G_ex, X_ex, ns, M, K, &w_raw, &w_f32);
+                            if (eff_flip_aware) {
+                                ts.expert_kl_gx_acc[(size_t) expert_idx] += std::max(0.0, ts.emp_fisher_trace_sum - prev_tr);
+                            }
+                        }
                         if (ts.a_is_moe_shared_full) {
                             double t_acc = 0.0;
                             for (int64_t s = 0; s < ns; ++s) {
@@ -9227,7 +12269,21 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                     }
 
                     // Seq level (any pass 0 or single pass) keeps the legacy accumulation.
-                    if (pass == 0) pass0_stats(ts, G_ex, X_ex, ns, M, K, nullptr, nullptr);
+                    if (pass == 0) {
+                        pass0_stats(ts, G_ex, X_ex, ns, M, K, nullptr, nullptr);
+                        if (eff_flip_aware) {
+                            double gx_s = 0.0;
+                            for (int64_t s = 0; s < ns; ++s) {
+                                const float * gs = G_ex + (size_t) s * (size_t) M;
+                                const float * xs = X_ex + (size_t) s * (size_t) K;
+                                double g2s = 0.0, x2s = 0.0;
+                                for (int64_t r = 0; r < M; ++r) g2s += (double) gs[r] * (double) gs[r];
+                                for (int64_t c = 0; c < K; ++c) x2s += (double) xs[c] * (double) xs[c];
+                                gx_s += g2s * x2s;
+                            }
+                            ts.expert_kl_gx_acc[(size_t) expert_idx] += gx_s;
+                        }
+                    }
                     if (ts.a_is_moe_shared_full) {
                         double t_acc = 0.0;
                         for (int64_t s = 0; s < ns; ++s) {
@@ -9323,7 +12379,18 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                     }
                 }
                 const double nll = tape.run_sequence_backward_draws(
-                    lctx, seq_toks.data(), seq_len, yaqa_draws, grad_fn, hooks, &terr, dpre, n_dpre);
+                    lctx, seq_toks.data(), seq_len, pass_draws, grad_fn, hooks, &terr, dpre, n_dpre);
+                if (nll >= 0.0 && record_gate_mass_this_pass) {
+                    for (int32_t t = 0; t < seq_len; ++t) {
+                        const double a2 = seq_gate_2a[(size_t) t];
+                        if (!(a2 > 0.0)) continue;
+                        const float p1_v = seq_p1[(size_t) t];
+                        if (p1_v < 0.90f)       flip_gate_mass_sum[0] += a2;
+                        else if (p1_v < 0.99f)  flip_gate_mass_sum[1] += a2;
+                        else if (p1_v < 0.999f) flip_gate_mass_sum[2] += a2;
+                        else                    flip_gate_mass_sum[3] += a2;
+                    }
+                }
                 if (nll < 0.0 || !gpu_acc_fatal_err.empty()) {
 #ifdef GGML_USE_CUDA
                     if (!opts.cpu_only) amp_yaqa_cuda_acc_clear();
@@ -9395,10 +12462,12 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
             }
 #endif
 
+            if (record_gate_mass_this_pass) flip_gate_mass_recorded = true;
             // Finalize factors for this pass! (Use per-tensor ts.hits so looped models don't inflate B by loop count!)
-            const double total_tok_draws = (double) std::max<int64_t>(1, n_seqs * (int64_t) seq_len * (int64_t) yaqa_draws);
-            const double total_seq_draws = (double) std::max<int64_t>(1, n_seqs * (int64_t) yaqa_draws);
+            const double total_tok_draws = (double) std::max<int64_t>(1, n_seqs * (int64_t) seq_len * (int64_t) n_kl_draws);
+            const double total_seq_draws = (double) std::max<int64_t>(1, n_seqs * (int64_t) n_kl_draws);
             const double emp_denom = (opts.level == AMP_YAQA_SEQ) ? total_seq_draws : total_tok_draws;
+            const double flip_tok_draws = (double) std::max<int64_t>(1, n_seqs * (int64_t) seq_len);
             for (const auto & nm : slice_names) {
                 auto & ts = st_map[nm];
                 if (ts.single_pass_only && pass > 0) continue;
@@ -9409,6 +12478,17 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                     ts.raw_trace = (std::isfinite(ts.emp_fisher_trace_sum) && ts.emp_fisher_trace_sum > 0.0)
                         ? (ts.emp_fisher_trace_sum / ((double) ts.E * (double) ts.M * (double) ts.K * norm_den))
                         : 0.0;
+                    if (eff_flip_aware) {
+                        ts.raw_flip_trace = (std::isfinite(ts.emp_flip_trace_sum) && ts.emp_flip_trace_sum > 0.0)
+                            ? (ts.emp_flip_trace_sum / ((double) ts.E * (double) ts.M * (double) ts.K * flip_tok_draws))
+                            : 0.0;
+                        if (ts.is_moe) {
+                            amp_yaqa_finalize_moe_flip_traces(
+                                ts.E, ts.expert_flip_trace_acc, ts.expert_kl_gx_acc,
+                                ts.expert_flip_hits, ts.expert_hits, 64.0, n_kl_draws,
+                                ts.expert_margin_trace_f32);
+                        }
+                    }
                 }
                 if (trace_only) {
                     ts.a_valid = std::isfinite(ts.grad_norm_sq) && ts.grad_norm_sq > 0.0;
@@ -9434,7 +12514,7 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                     if (ts.a_is_moe_shared_full) {
                         const bool ok_sh = amp_yaqa_finalize_moe_shared_full_a(
                             ts.E, ts.M, ts.A_acc, ts.expert_trace_acc, moe_shrink_hits,
-                            64.0, yaqa_draws, &ts.expert_trace_f32, &ts.expert_freq_f32, moe_freq_hits);
+                            64.0, n_kl_draws, &ts.expert_trace_f32, &ts.expert_freq_f32, moe_freq_hits);
                         ts.a_valid = ok_sh && std::isfinite(ts.grad_norm_sq) && ts.grad_norm_sq > 0.0;
                         if (!ok_sh) {
                             fprintf(stderr, "[amp-yaqa] WARNING: MoE shared full-A tensor '%s' produced degenerate output Fisher; skipping\n",
@@ -9444,7 +12524,7 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                         std::vector<float> moe_em;
                         amp_yaqa_finalize_moe_diag_rows(
                             ts.E, ts.M, ts.A_acc, moe_shrink_hits, moe_em,
-                            amp_is_moe_aligned_output_name(ts.name), 64.0, yaqa_draws,
+                            amp_is_moe_aligned_output_name(ts.name), 64.0, n_kl_draws,
                             &ts.expert_trace_f32, &ts.expert_freq_f32, moe_freq_hits,
                             opts.level == AMP_YAQA_SEQ ? nullptr : &ts.expert_w_sum,
                             opts.level == AMP_YAQA_SEQ ? nullptr : &ts.expert_w2_sum);
@@ -9494,7 +12574,7 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                         std::vector<float> moe_em;
                         amp_yaqa_finalize_moe_diag_rows(
                             ts.E, ts.M, ts.A_acc, moe_shrink_hits, moe_em,
-                            amp_is_moe_aligned_output_name(ts.name), 64.0, yaqa_draws,
+                            amp_is_moe_aligned_output_name(ts.name), 64.0, n_kl_draws,
                             &ts.expert_trace_f32, &ts.expert_freq_f32, moe_freq_hits,
                             opts.level == AMP_YAQA_SEQ ? nullptr : &ts.expert_w_sum,
                             opts.level == AMP_YAQA_SEQ ? nullptr : &ts.expert_w2_sum);
@@ -9535,7 +12615,7 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                         std::vector<float> moe_em;
                         amp_yaqa_finalize_moe_diag_rows(
                             ts.E, ts.M, ts.A_acc, moe_shrink_hits, moe_em,
-                            amp_is_moe_aligned_output_name(ts.name), 64.0, yaqa_draws,
+                            amp_is_moe_aligned_output_name(ts.name), 64.0, n_kl_draws,
                             &ts.expert_trace_f32, &ts.expert_freq_f32, moe_freq_hits,
                             opts.level == AMP_YAQA_SEQ ? nullptr : &ts.expert_w_sum,
                             opts.level == AMP_YAQA_SEQ ? nullptr : &ts.expert_w2_sum);
@@ -9702,29 +12782,44 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                 sum.max_top1_share = std::max(sum.max_top1_share, ts.tok_cap.tok_top1_share());
                 tok_n_eff_all.push_back(ts.tok_cap.tok_n_eff());
             }
+            if (eff_flip_aware && ts.flip_cap.h_sum > 0.0) {
+                sum.n_flip_capped       += ts.flip_cap.n_capped;
+                sum.flip_removed_frac    = std::max(sum.flip_removed_frac, ts.flip_cap.removed_frac());
+                sum.flip_max_top1_share  = std::max(sum.flip_max_top1_share, ts.flip_cap.top1_share());
+                flip_n_eff_all.push_back(ts.flip_cap.n_eff());
+            }
             if (ts.hits == 0 || !std::isfinite(ts.grad_norm_sq) || !(ts.grad_norm_sq > 0.0)) continue;
             if (ts.single_pass_only && !ts.a_valid) continue;
             std::vector<float> a_out, b_out;
             uint8_t mode_flag = 0u;
+            const size_t moe_meta_mult = eff_flip_aware ? 3u : 2u;
             if (ts.a_is_moe_shared_full) {
                 std::vector<float> a_triu;
                 pack_full_to_triu_f32(ts.A_acc.data(), ts.M, a_triu);
                 const size_t n_triu = a_triu.size();
-                a_out.resize(n_triu + 2u * (size_t) ts.E);
+                a_out.resize(n_triu + moe_meta_mult * (size_t) ts.E);
                 std::memcpy(a_out.data(), a_triu.data(), n_triu * sizeof(float));
                 for (size_t e = 0; e < (size_t) ts.E; ++e) {
                     a_out[n_triu + e] = (e < ts.expert_trace_f32.size()) ? ts.expert_trace_f32[e] : 1.0f;
                     a_out[n_triu + (size_t) ts.E + e] = (e < ts.expert_freq_f32.size()) ? ts.expert_freq_f32[e] : (1.0f / (float) ts.E);
+                    if (eff_flip_aware) {
+                        a_out[n_triu + 2u * (size_t) ts.E + e] =
+                            (e < ts.expert_margin_trace_f32.size()) ? ts.expert_margin_trace_f32[e] : 1.0f;
+                    }
                 }
                 mode_flag = 3u;
                 ++sum.n_moe_shared_full_a;
             } else if (ts.is_moe) {
-                a_out.resize((size_t) ts.E * (size_t) ts.M + 2u * (size_t) ts.E);
+                a_out.resize((size_t) ts.E * (size_t) ts.M + moe_meta_mult * (size_t) ts.E);
                 const size_t n_em = (size_t) ts.E * (size_t) ts.M;
                 for (size_t i = 0; i < n_em; ++i) a_out[i] = (float) ts.A_cur[i];
                 for (size_t e = 0; e < (size_t) ts.E; ++e) {
                     a_out[n_em + e] = (e < ts.expert_trace_f32.size()) ? ts.expert_trace_f32[e] : 1.0f;
                     a_out[n_em + (size_t) ts.E + e] = (e < ts.expert_freq_f32.size()) ? ts.expert_freq_f32[e] : (1.0f / (float) ts.E);
+                    if (eff_flip_aware) {
+                        a_out[n_em + 2u * (size_t) ts.E + e] =
+                            (e < ts.expert_margin_trace_f32.size()) ? ts.expert_margin_trace_f32[e] : 1.0f;
+                    }
                 }
                 mode_flag = 2u;
                 ++sum.n_moe_diag_a;
@@ -9748,15 +12843,17 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
             if (!b_out.empty()) sha.update(b_out.data(), b_out.size() * sizeof(float));
 
             OutToc te;
-            te.name      = ts.name;
-            te.M         = ts.M;
-            te.K         = ts.K;
-            te.E         = ts.E;
-            te.a_is_diag = mode_flag;
-            te.raw_trace = (std::isfinite(ts.raw_trace) && ts.raw_trace >= 0.0) ? ts.raw_trace : 0.0;
-            te.off       = cursor;
-            te.size      = (uint64_t) (a_out.size() + b_out.size()) * sizeof(float);
-            te.sha       = sha.finish();
+            te.name           = ts.name;
+            te.M              = ts.M;
+            te.K              = ts.K;
+            te.E              = ts.E;
+            te.a_is_diag      = mode_flag;
+            te.raw_trace      = (std::isfinite(ts.raw_trace) && ts.raw_trace >= 0.0) ? ts.raw_trace : 0.0;
+            te.raw_flip_trace = (eff_flip_aware && std::isfinite(ts.raw_flip_trace) && ts.raw_flip_trace >= 0.0) ? ts.raw_flip_trace : 0.0;
+            te.mean_w2        = (eff_flip_aware && ts.have_mean_w2 && std::isfinite(ts.mean_w2) && ts.mean_w2 >= 0.0) ? ts.mean_w2 : 0.0;
+            te.off            = cursor;
+            te.size           = (uint64_t) (a_out.size() + b_out.size()) * sizeof(float);
+            te.sha            = sha.finish();
 
             ofs.write(reinterpret_cast<const char *>(a_out.data()), (std::streamsize) (a_out.size() * sizeof(float)));
             if (!b_out.empty()) {
@@ -9861,49 +12958,10 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
         return sum;
     }
 
-    // Serialize TOC and backpatch header atomically
-    std::vector<char> toc_bytes;
-    auto push_bytes = [&](const void * src, size_t n) {
-        const size_t o = toc_bytes.size();
-        toc_bytes.resize(o + n);
-        std::memcpy(toc_bytes.data() + o, src, n);
-    };
-    for (const auto & e : out_toc) {
-        const uint32_t slen = (uint32_t) e.name.size();
-        push_bytes(&slen, 4);
-        if (slen > 0) push_bytes(e.name.data(), slen);
-        push_bytes(&e.M, 8);
-        push_bytes(&e.K, 8);
-        push_bytes(&e.E, 8);
-        push_bytes(&e.a_is_diag, 1);
-        push_bytes(&e.raw_trace, 8);
-        push_bytes(&e.off, 8);
-        push_bytes(&e.size, 8);
-        push_bytes(e.sha.data(), 32);
-    }
-    push_bytes(&ple_sz, 8);
-    push_bytes(ple_sha.data(), 32);
-
-    const uint64_t toc_off = cursor;
-    ofs.write(toc_bytes.data(), (std::streamsize) toc_bytes.size());
-
-    std::memcpy(hdr.magic, AMPYAQ_MAGIC, 8);
-    hdr.version         = AMPYAQ_VERSION;
-    hdr.endian_magic    = AMPCAL_ENDIAN_LE;
-    hdr.model_file_size = model_sz;
-    std::memcpy(hdr.model_sha256, model_sha.data(), 32);
-    hdr.toc_off   = toc_off;
-    hdr.toc_size  = (uint64_t) toc_bytes.size();
-    hdr.toc_count = (uint64_t) out_toc.size();
-    Sha256 tsha;
-    tsha.update(toc_bytes.data(), toc_bytes.size());
-    const auto tdig = tsha.finish();
-    std::memcpy(hdr.toc_sha256, tdig.data(), 32);
-
-    ofs.seekp(0, std::ios::beg);
-    ofs.write(reinterpret_cast<const char *>(&hdr), sizeof(hdr));
-    ofs.flush();
-    const bool ok_w = ofs.good();
+    // Serialize TOC and backpatch header atomically using the shared v5/v6 serializer.
+    const bool ok_w = finalize_yaqa_stream_v5_v6(
+        ofs, cursor, model_sz, model_sha, ple_sz, ple_sha, out_toc, eff_flip_aware,
+        eff_flip_aware ? &eff_margin_gate : nullptr);
     ofs.close();
     if (!ok_w || !atomic_replace_file(tmp_p, out_p)) {
         if (!use_ckpt) { std::error_code ec; fs::remove(tmp_p, ec); }
@@ -9980,6 +13038,34 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                amp_yaqa_collect_tag(ccfg).c_str(), ccfg.tok_cap > 1.0 ? ccfg.tok_cap : 0.0,
                (unsigned long long) sum.n_tok_capped, sum.min_n_eff, sum.median_n_eff, sum.max_top1_share,
                tok_n_eff_all.size());
+    }
+    if (eff_flip_aware) {
+        const double gm_tot = flip_gate_mass_sum[0] + flip_gate_mass_sum[1] + flip_gate_mass_sum[2] + flip_gate_mass_sum[3];
+        if (gm_tot > 0.0) {
+            sum.flip_gate_mass_lt90   = flip_gate_mass_sum[0] / gm_tot;
+            sum.flip_gate_mass_90_99  = flip_gate_mass_sum[1] / gm_tot;
+            sum.flip_gate_mass_99_999 = flip_gate_mass_sum[2] / gm_tot;
+            sum.flip_gate_mass_gt999  = flip_gate_mass_sum[3] / gm_tot;
+        }
+        if (!flip_n_eff_all.empty()) {
+            std::sort(flip_n_eff_all.begin(), flip_n_eff_all.end());
+            sum.flip_min_n_eff = flip_n_eff_all.front();
+        }
+        printf("[amp-yaqa] Flip-margin stream: leverage-capped=%llu max_removed=%.1f%% min_n_eff=%.1f max_top1=%.4f | "
+               "gate_mass(<0.90=%.1f%%, 0.90-0.99=%.1f%%, 0.99-0.999=%.1f%%, >=0.999=%.1f%%)\n",
+               (unsigned long long) sum.n_flip_capped, 100.0 * sum.flip_removed_frac,
+               sum.flip_min_n_eff, sum.flip_max_top1_share,
+               100.0 * sum.flip_gate_mass_lt90, 100.0 * sum.flip_gate_mass_90_99,
+               100.0 * sum.flip_gate_mass_99_999, 100.0 * sum.flip_gate_mass_gt999);
+        if (sum.flip_gate_mass_gt999 > 0.10) {
+            fprintf(stderr, "[amp-yaqa] WARNING: flip-margin gate mass at p>=0.999 is %.1f%% (>10%%); "
+                            "consider --flip-cal-mcut 6.0 or adjusting --flip-cal-sigma/--flip-cal-nu\n",
+                    100.0 * sum.flip_gate_mass_gt999);
+        }
+        if (sum.flip_removed_frac > 0.20) {
+            fprintf(stderr, "[amp-yaqa] WARNING: margin leverage winsorizer removed %.1f%% (>20%%) of raw flip trace on at least one tensor\n",
+                    100.0 * sum.flip_removed_frac);
+        }
     }
     if (sum.n_zero_grad > 0) {
         fprintf(stderr, "[amp-yaqa] WARNING: %u/%zu active tensors received ZERO backward gradient across all slices!\n",

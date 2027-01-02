@@ -7,6 +7,9 @@
 #include "sjkvarn-lowbits.cuh"
 #include "../ggml-sjkvarn.h"
 
+#include <atomic>
+#include <mutex>
+
 // Pack gathers device bytes into coalesced host stores; unpack reads full host sectors before device scatter.
 static __global__ void sj_kvarn_strip_master_copy(uint8_t * master, size_t master_records, uint8_t * canonical,
         size_t n_records, const int32_t * record_ids, sj_kvarn_lowbits::strip_master_layout l, bool pack) {
@@ -147,7 +150,8 @@ struct sj_kvarn_trellis_cb_registry {
     std::vector<std::pair<const void *, const void *>> syms2;
     std::vector<std::pair<const void *, const void *>> syms4;
     std::vector<const void *> tok;
-    bool done[GGML_CUDA_MAX_DEVICES] = { false };
+    std::atomic<bool> done[GGML_CUDA_MAX_DEVICES]{};
+    std::mutex mtx;
 };
 static sj_kvarn_trellis_cb_registry & sj_kvarn_trellis_cb_reg() {
     static sj_kvarn_trellis_cb_registry r;
@@ -168,27 +172,81 @@ void ggml_cuda_sj_kvarn_trellis_cb4_register(const void * sym_k, const void * sy
 void ggml_cuda_sj_kvarn_trellis_tok_register(const void * sym) {
     sj_kvarn_trellis_cb_reg().tok.push_back(sym);
 }
+// Graph-capture-safe upload to a registered __device__ symbol pointer.
+// Synchronous cudaMemcpyToSymbol fails with cudaErrorStreamCaptureImplicit (906) even under Relaxed capture.
+static cudaError_t sj_kvarn_capture_safe_memcpy_to_symbol(const void * symbol, const void * src, size_t count) {
+    if (count == 0) {
+        return cudaSuccess;
+    }
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(CUDART_VERSION) && (CUDART_VERSION >= 10010)
+    cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
+    cudaError_t err = cudaThreadExchangeStreamCaptureMode(&mode);
+    if (err != cudaSuccess) {
+        (void) cudaGetLastError();
+        return err;
+    }
+    struct capture_mode_restore {
+        cudaStreamCaptureMode saved;
+        ~capture_mode_restore() {
+            cudaStreamCaptureMode cur = saved;
+            (void) cudaThreadExchangeStreamCaptureMode(&cur);
+        }
+    } restore_guard{mode};
+
+    cudaStream_t side_stream = nullptr;
+    err = cudaStreamCreateWithFlags(&side_stream, cudaStreamNonBlocking);
+    if (err != cudaSuccess) {
+        (void) cudaGetLastError();
+        return err;
+    }
+
+    err = cudaMemcpyToSymbolAsync(symbol, src, count, 0, cudaMemcpyHostToDevice, side_stream);
+    if (err == cudaSuccess) {
+        err = cudaStreamSynchronize(side_stream);
+    }
+    if (err != cudaSuccess) {
+        (void) cudaGetLastError();
+    }
+    const cudaError_t destroy_err = cudaStreamDestroy(side_stream);
+    if (destroy_err != cudaSuccess) {
+        (void) cudaGetLastError();
+    }
+    return err != cudaSuccess ? err : destroy_err;
+#else
+    return cudaMemcpyToSymbol(symbol, src, count, 0, cudaMemcpyHostToDevice);
+#endif
+}
 static int sj_kvarn_trellis_cb_copy(const std::vector<std::pair<const void *, const void *>> & syms, const uint16_t * hk, const uint16_t * hv, size_t nwin) {
     int n_ok = 0;
     for (const auto & s : syms) {
-        // a translation unit whose device code dropped its unreferenced copy has no symbol: skip it
-        const cudaError_t ek = cudaMemcpyToSymbol(s.first,  hk, nwin*sizeof(uint16_t));
-        const cudaError_t ev = cudaMemcpyToSymbol(s.second, hv, nwin*sizeof(uint16_t));
-        if (ek == cudaSuccess && ev == cudaSuccess) {
-            ++n_ok;
-        } else {
+        // a translation unit whose device code dropped its unreferenced copy has no symbol: skip only cudaErrorInvalidSymbol
+        const cudaError_t ek = sj_kvarn_capture_safe_memcpy_to_symbol(s.first,  hk, nwin*sizeof(uint16_t));
+        if (ek == cudaErrorInvalidSymbol) {
             (void) cudaGetLastError();
+            continue;
         }
+        CUDA_CHECK(ek);
+        const cudaError_t ev = sj_kvarn_capture_safe_memcpy_to_symbol(s.second, hv, nwin*sizeof(uint16_t));
+        if (ev == cudaErrorInvalidSymbol) {
+            (void) cudaGetLastError();
+            continue;
+        }
+        CUDA_CHECK(ev);
+        ++n_ok;
     }
     return n_ok;
 }
 void ggml_cuda_sj_kvarn_trellis_cb_init() {
     sj_kvarn_trellis_cb_registry & r = sj_kvarn_trellis_cb_reg();
     const int id = ggml_cuda_get_device();
-    if (r.done[id]) {
+    GGML_ASSERT(id >= 0 && id < GGML_CUDA_MAX_DEVICES);
+    if (r.done[id].load(std::memory_order_acquire)) {
         return;
     }
-    r.done[id] = true;
+    std::lock_guard<std::mutex> lock(r.mtx);
+    if (r.done[id].load(std::memory_order_relaxed)) {
+        return;
+    }
     if (getenv("GGML_SJKVARN_TRELLIS_CB") != nullptr) {
         const int n_ok = sj_kvarn_trellis_cb_copy(r.syms, ggml_sj_kvarn::trellis::cb(false), ggml_sj_kvarn::trellis::cb(true), sj_kvarn_tr::NWIN);
         GGML_LOG_INFO("%s: trellis codebook override copied to %d of %zu device symbol pairs (device %d)\n", __func__, n_ok, r.syms.size(), id);
@@ -206,7 +264,13 @@ void ggml_cuda_sj_kvarn_trellis_cb_init() {
         const int flags = (ggml_sj_kvarn::trellis3::tokens() ? 1 : 0) | (ggml_sj_kvarn::trellis3::tokens4() ? 2 : 0);
         int n_ok = 0;
         for (const void * s : r.tok) {
-            if (cudaMemcpyToSymbol(s, &flags, sizeof(flags)) == cudaSuccess) { ++n_ok; } else { (void) cudaGetLastError(); }
+            const cudaError_t et = sj_kvarn_capture_safe_memcpy_to_symbol(s, &flags, sizeof(flags));
+            if (et == cudaErrorInvalidSymbol) {
+                (void) cudaGetLastError();
+                continue;
+            }
+            CUDA_CHECK(et);
+            ++n_ok;
         }
         GGML_LOG_INFO("%s: trellis token-traversal flags %d set in %d of %zu decoder symbols (device %d)\n", __func__, flags, n_ok, r.tok.size(), id);
         GGML_ASSERT(r.tok.empty() || n_ok > 0); // the seal uses the token axis: the decoders must see the flag
@@ -221,6 +285,7 @@ void ggml_cuda_sj_kvarn_trellis_cb_init() {
         GGML_LOG_INFO("%s: trellis4 (token axis) host codebook copied to %d of %zu device symbol pairs (device %d)\n", __func__, n_ok, r.syms4.size(), id);
         GGML_ASSERT(r.syms4.empty() || n_ok > 0);
     }
+    r.done[id].store(true, std::memory_order_release);
 }
 struct sj_kvarn_seal_cb_registrar {
     sj_kvarn_seal_cb_registrar() {

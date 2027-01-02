@@ -1321,6 +1321,7 @@ struct PolishElemScratch {
         if (pin_host) { cudaFreeHost(pin_host); pin_host = nullptr; pin_cap = 0; }
         const size_t alloc_b = std::max<size_t>(need_bytes, 4ULL << 20);
         if (cudaMallocHost(&pin_host, alloc_b) != cudaSuccess) {
+            (void) cudaGetLastError(); // clear sticky CUDA error so callers never poison later in-place kernels
             pin_host = nullptr;
             return false;
         }
@@ -1336,6 +1337,7 @@ struct PolishElemScratch {
         if (!vram_has_headroom(need_bytes, 0, 0)) return false;
         if (ptr) { cudaFree(ptr); ptr = nullptr; cap = 0; }
         if (cudaMalloc(&ptr, need_bytes) != cudaSuccess) {
+            (void) cudaGetLastError(); // clear sticky CUDA error so callers never poison later in-place kernels
             ptr = nullptr;
             return false;
         }
@@ -1361,6 +1363,7 @@ struct PolishElemScratch {
                 cudaMalloc(&dev_c, bytes) != cudaSuccess ||
                 cudaMalloc(&dev_d, bytes) != cudaSuccess ||
                 cudaMalloc(&dev_e, bytes) != cudaSuccess) {
+                (void) cudaGetLastError(); // clear sticky CUDA error before release/fallback
                 release();
                 return false;
             }
@@ -1487,6 +1490,20 @@ struct AmpGpuGradPool {
     std::unordered_map<size_t, std::vector<float *>> buckets;
 };
 
+struct AmpPinnedSpillPool {
+    struct Chunk {
+        uint8_t * ptr       = nullptr;
+        size_t    cap_bytes = 0;
+    };
+    bool               disabled        = false;
+    size_t             max_budget      = 0;
+    size_t             allocated_bytes = 0;
+    size_t             used_bytes      = 0;
+    size_t             cur_chunk       = 0;
+    size_t             cur_off_bytes   = 0;
+    std::vector<Chunk> chunks;
+};
+
 // =========================================================================
 // Env Kill Switches
 // =========================================================================
@@ -1497,11 +1514,28 @@ bool amp_polish_cuda_elem_enabled() {
 }
 
 bool amp_polish_gpu_tape_enabled() {
-    static const bool on = []() {
-        const char * e = std::getenv("AMP_POLISH_GPU_TAPE");
-        return e && std::strcmp(e, "1") == 0; // off until files made with it are measured: rounds differently, in polish and in YAQA
-    }();
-    return on;
+    const char * e = std::getenv("AMP_POLISH_GPU_TAPE");
+    return e && std::strcmp(e, "1") == 0; // off until files made with it are measured: rounds differently, in polish and in YAQA
+}
+
+bool amp_polish_gpu_sync_timers_enabled() {
+    const char * e = std::getenv("AMP_POLISH_SYNC_TIMERS");
+    return e && std::strcmp(e, "1") == 0;
+}
+
+void * amp_polish_gpu_stream_ptr() {
+    auto & s = get_scratch();
+    std::lock_guard<std::mutex> lk(s.mu);
+    if (!s.ensure_stream()) return nullptr;
+    return static_cast<void *>(s.stream);
+}
+
+void * amp_polish_gpu_cublas_ptr() {
+    auto & s = get_scratch();
+    std::lock_guard<std::mutex> lk(s.mu);
+    if (!s.ensure_cublas()) return nullptr;
+    (void) cublasSetPointerMode(s.cublas, CUBLAS_POINTER_MODE_HOST);
+    return static_cast<void *>(s.cublas);
 }
 
 // =========================================================================
@@ -1593,6 +1627,7 @@ float * amp_gpu_act_pool_alloc(AmpGpuActSlabPool * pool, size_t n_floats) {
 
     float * dev_ptr = nullptr;
     if (cudaMalloc(&dev_ptr, alloc_bytes) != cudaSuccess || !dev_ptr) {
+        (void) cudaGetLastError(); // clear sticky CUDA error so callers never poison later in-place kernels
         return nullptr;
     }
     pool->chunks.push_back({ dev_ptr, cap_floats });
@@ -1607,6 +1642,98 @@ size_t amp_gpu_act_pool_allocated_bytes(const AmpGpuActSlabPool * pool) {
     return pool ? pool->allocated_bytes : 0;
 }
 size_t amp_gpu_act_pool_used_bytes(const AmpGpuActSlabPool * pool) {
+    return pool ? pool->used_bytes : 0;
+}
+
+void * amp_gpu_act_pool_alloc_bytes(AmpGpuActSlabPool * pool, size_t n_bytes) {
+    if (!pool || n_bytes == 0) return nullptr;
+    const size_t n_floats = (n_bytes + sizeof(float) - 1u) / sizeof(float);
+    return static_cast<void *>(amp_gpu_act_pool_alloc(pool, n_floats));
+}
+
+// =========================================================================
+// Pinned Host Spill Ring API (native-dtype overflow when VRAM arena fills)
+// =========================================================================
+
+AmpPinnedSpillPool * amp_pinned_spill_create(size_t max_budget_bytes) {
+    auto * p = new AmpPinnedSpillPool();
+    if (max_budget_bytes == 0) {
+        const char * env_mib = std::getenv("AMP_POLISH_SPILL_MIB");
+        if (env_mib && env_mib[0] != '\0') {
+            const long long mib = std::atoll(env_mib);
+            if (mib <= 0) {
+                p->disabled = true;
+                p->max_budget = 0;
+                return p;
+            }
+            max_budget_bytes = (size_t) mib * (1ULL << 20);
+        } else {
+            max_budget_bytes = 4096ULL << 20; // 4 GiB default spill ring budget
+        }
+    }
+    p->max_budget = max_budget_bytes;
+    return p;
+}
+
+void amp_pinned_spill_destroy(AmpPinnedSpillPool * pool) {
+    if (!pool) return;
+    for (auto & ch : pool->chunks) {
+        if (ch.ptr) cudaFreeHost(ch.ptr);
+    }
+    pool->chunks.clear();
+    delete pool;
+}
+
+void amp_pinned_spill_reset(AmpPinnedSpillPool * pool) {
+    if (!pool) return;
+    pool->cur_chunk     = 0;
+    pool->cur_off_bytes = 0;
+    pool->used_bytes    = 0;
+}
+
+void * amp_pinned_spill_alloc(AmpPinnedSpillPool * pool, size_t n_bytes) {
+    if (!pool || pool->disabled || n_bytes == 0) return nullptr;
+    // 256-byte alignment for DMA efficiency
+    const size_t aligned = (n_bytes + 255u) & ~size_t(255u);
+    if (aligned < n_bytes) return nullptr;
+    while (pool->cur_chunk < pool->chunks.size()) {
+        auto & ch = pool->chunks[pool->cur_chunk];
+        if (pool->cur_off_bytes + aligned <= ch.cap_bytes) {
+            uint8_t * out = ch.ptr + pool->cur_off_bytes;
+            pool->cur_off_bytes += aligned;
+            pool->used_bytes    += aligned;
+            return out;
+        }
+        ++pool->cur_chunk;
+        pool->cur_off_bytes = 0;
+    }
+    if (pool->max_budget > 0) {
+        if (pool->allocated_bytes >= pool->max_budget) return nullptr;
+        if (aligned > pool->max_budget - pool->allocated_bytes) return nullptr;
+    }
+    const size_t default_chunk = 32ULL << 20; // 32 MiB pinned ring chunks
+    size_t chunk_b = std::max<size_t>(aligned, default_chunk);
+    if (pool->max_budget > 0) {
+        chunk_b = std::min<size_t>(chunk_b, pool->max_budget - pool->allocated_bytes);
+    }
+    uint8_t * ptr = nullptr;
+    if (cudaHostAlloc(&ptr, chunk_b, cudaHostAllocDefault) != cudaSuccess || !ptr) {
+        (void) cudaGetLastError();
+        return nullptr;
+    }
+    pool->chunks.push_back({ ptr, chunk_b });
+    pool->allocated_bytes += chunk_b;
+    pool->cur_chunk        = pool->chunks.size() - 1;
+    pool->cur_off_bytes    = aligned;
+    pool->used_bytes      += aligned;
+    return ptr;
+}
+
+size_t amp_pinned_spill_allocated_bytes(const AmpPinnedSpillPool * pool) {
+    return pool ? pool->allocated_bytes : 0;
+}
+
+size_t amp_pinned_spill_used_bytes(const AmpPinnedSpillPool * pool) {
     return pool ? pool->used_bytes : 0;
 }
 
@@ -1663,7 +1790,10 @@ float * amp_gpu_grad_pool_acquire(AmpGpuGradPool * pool, size_t n_floats) {
     const size_t bytes = alloc_floats * sizeof(float);
     if (!vram_has_headroom(bytes, pool->max_budget, 0)) return nullptr;
     float * ptr = nullptr;
-    if (cudaMalloc(&ptr, bytes) != cudaSuccess) return nullptr;
+    if (cudaMalloc(&ptr, bytes) != cudaSuccess) {
+        (void) cudaGetLastError(); // clear sticky CUDA error so callers never poison later in-place kernels
+        return nullptr;
+    }
     return ptr;
 }
 
@@ -1700,6 +1830,18 @@ void amp_gpu_grad_pool_release(AmpGpuGradPool * pool, float * ptr, size_t n_floa
 
 size_t amp_gpu_grad_pool_retained_bytes(const AmpGpuGradPool * pool) {
     return pool ? pool->retained_bytes : 0;
+}
+
+void * amp_gpu_grad_pool_acquire_bytes(AmpGpuGradPool * pool, size_t n_bytes) {
+    if (!pool || n_bytes == 0) return nullptr;
+    const size_t n_floats = (n_bytes + sizeof(float) - 1u) / sizeof(float);
+    return static_cast<void *>(amp_gpu_grad_pool_acquire(pool, n_floats));
+}
+
+void amp_gpu_grad_pool_release_bytes(AmpGpuGradPool * pool, void * ptr, size_t n_bytes) {
+    if (!pool || !ptr || n_bytes == 0) return;
+    const size_t n_floats = (n_bytes + sizeof(float) - 1u) / sizeof(float);
+    amp_gpu_grad_pool_release(pool, static_cast<float *>(ptr), n_floats);
 }
 
 // =========================================================================
@@ -1746,6 +1888,138 @@ bool amp_polish_gpu_capture_to_f32(const void * dev_src, int ggml_type_id, int64
     }
     // Synchronize the tiny D2D copy/cast so ggml_backend_sched may safely reuse dev_src immediately.
     return cudaStreamSynchronize(st) == cudaSuccess;
+}
+
+bool amp_polish_gpu_capture_native(const void * dev_src, int ggml_type_id, int64_t nel, void * d_dst, size_t * bytes_out) {
+    const int eb = amp_polish_native_elem_bytes(ggml_type_id);
+    if (!dev_src || !d_dst || nel <= 0 || eb <= 0) return false;
+    const size_t n_bytes = (size_t) nel * (size_t) eb;
+    auto & s = get_scratch();
+    std::lock_guard<std::mutex> lk(s.mu);
+    if (!s.ensure_stream()) return false;
+    if (cudaMemcpyAsync(d_dst, dev_src, n_bytes, cudaMemcpyDeviceToDevice, s.stream) != cudaSuccess) {
+        return false;
+    }
+    // ggml-cuda uses cudaStreamNonBlocking, so the D2D copy into the native arena must complete
+    // before returning to ggml_backend_sched, which may immediately recycle dev_src.
+    if (cudaStreamSynchronize(s.stream) != cudaSuccess) return false;
+    if (bytes_out) *bytes_out = n_bytes;
+    return true;
+}
+
+bool amp_polish_gpu_spill_d2h_native(const void * dev_src, int ggml_type_id, int64_t nel, void * h_pinned_dst, size_t * bytes_out) {
+    const int eb = amp_polish_native_elem_bytes(ggml_type_id);
+    if (!dev_src || !h_pinned_dst || nel <= 0 || eb <= 0) return false;
+    const size_t n_bytes = (size_t) nel * (size_t) eb;
+    auto & s = get_scratch();
+    std::lock_guard<std::mutex> lk(s.mu);
+    if (!s.ensure_stream()) return false;
+    if (cudaMemcpyAsync(h_pinned_dst, dev_src, n_bytes, cudaMemcpyDeviceToHost, s.stream) != cudaSuccess) {
+        return false;
+    }
+    if (cudaStreamSynchronize(s.stream) != cudaSuccess) return false;
+    if (bytes_out) *bytes_out = n_bytes;
+    return true;
+}
+
+bool amp_polish_gpu_widen_to_f32_async(const void * d_src_native, int ggml_type_id, int64_t nel, float * d_dst_f32) {
+    if (!d_src_native || !d_dst_f32 || nel <= 0) return false;
+    auto & s = get_scratch();
+    std::lock_guard<std::mutex> lk(s.mu);
+    if (!s.ensure_stream()) return false;
+    const cudaStream_t st = s.stream;
+    const int threads = 256;
+    const int blocks = (int) ((nel + threads - 1) / threads);
+    if (ggml_type_id == GGML_TYPE_F32) {
+        if (d_src_native == d_dst_f32) return true;
+        return cudaMemcpyAsync(d_dst_f32, d_src_native, (size_t) nel * sizeof(float), cudaMemcpyDeviceToDevice, st) == cudaSuccess;
+    }
+    if (ggml_type_id == GGML_TYPE_F16) {
+        k_polish_f16_to_f32<<<blocks, threads, 0, st>>>(reinterpret_cast<const uint16_t *>(d_src_native), d_dst_f32, nel);
+        return cudaGetLastError() == cudaSuccess;
+    }
+    if (ggml_type_id == GGML_TYPE_BF16) {
+        k_polish_bf16_to_f32<<<blocks, threads, 0, st>>>(reinterpret_cast<const uint16_t *>(d_src_native), d_dst_f32, nel);
+        return cudaGetLastError() == cudaSuccess;
+    }
+    return false;
+}
+
+bool amp_polish_gpu_upload_native_to_f32(const void * h_src_native, int ggml_type_id, int64_t nel, float * d_dst_f32, void * d_tmp_native) {
+    const int eb = amp_polish_native_elem_bytes(ggml_type_id);
+    if (!h_src_native || !d_dst_f32 || nel <= 0 || eb <= 0) return false;
+    const size_t n_bytes = (size_t) nel * (size_t) eb;
+    auto & s = get_scratch();
+    std::lock_guard<std::mutex> lk(s.mu);
+    if (!s.ensure_stream()) return false;
+    const cudaStream_t st = s.stream;
+    if (ggml_type_id == GGML_TYPE_F32) {
+        return cudaMemcpyAsync(d_dst_f32, h_src_native, n_bytes, cudaMemcpyHostToDevice, st) == cudaSuccess;
+    }
+    if (ggml_type_id == GGML_TYPE_F16 || ggml_type_id == GGML_TYPE_BF16) {
+        void * d_raw = d_tmp_native;
+        if (!d_raw) {
+            if (!s.ensure_buf(s.d_wslice, s.cap_wslice, n_bytes)) return false;
+            d_raw = s.d_wslice;
+        }
+        if (cudaMemcpyAsync(d_raw, h_src_native, n_bytes, cudaMemcpyHostToDevice, st) != cudaSuccess) {
+            return false;
+        }
+        const int threads = 256;
+        const int blocks = (int) ((nel + threads - 1) / threads);
+        if (ggml_type_id == GGML_TYPE_F16) {
+            k_polish_f16_to_f32<<<blocks, threads, 0, st>>>(reinterpret_cast<const uint16_t *>(d_raw), d_dst_f32, nel);
+        } else {
+            k_polish_bf16_to_f32<<<blocks, threads, 0, st>>>(reinterpret_cast<const uint16_t *>(d_raw), d_dst_f32, nel);
+        }
+        return cudaGetLastError() == cudaSuccess;
+    }
+    return false;
+}
+
+bool amp_polish_gpu_copy_d2d_bytes(const void * d_src, void * d_dst, size_t n_bytes) {
+    if (!d_src || !d_dst || n_bytes == 0) return false;
+    auto & s = get_scratch();
+    std::lock_guard<std::mutex> lk(s.mu);
+    if (!s.ensure_stream()) return false;
+    return cudaMemcpyAsync(d_dst, d_src, n_bytes, cudaMemcpyDeviceToDevice, s.stream) == cudaSuccess;
+}
+
+bool amp_polish_gpu_copy_d2h_bytes(const void * d_src, void * h_dst, size_t n_bytes) {
+    if (!d_src || !h_dst || n_bytes == 0) return false;
+    auto & s = get_scratch();
+    std::lock_guard<std::mutex> lk(s.mu);
+    if (!s.ensure_stream()) return false;
+    if (s.ensure_pinned(n_bytes)) {
+        if (cudaMemcpyAsync(s.pin_host, d_src, n_bytes, cudaMemcpyDeviceToHost, s.stream) != cudaSuccess) return false;
+        if (cudaStreamSynchronize(s.stream) != cudaSuccess) return false;
+        std::memcpy(h_dst, s.pin_host, n_bytes);
+        return true;
+    }
+    if (cudaMemcpyAsync(h_dst, d_src, n_bytes, cudaMemcpyDeviceToHost, s.stream) != cudaSuccess) return false;
+    return cudaStreamSynchronize(s.stream) == cudaSuccess;
+}
+
+bool amp_polish_gpu_copy_h2d_bytes(const void * h_src, void * d_dst, size_t n_bytes) {
+    if (!h_src || !d_dst || n_bytes == 0) return false;
+    auto & s = get_scratch();
+    std::lock_guard<std::mutex> lk(s.mu);
+    if (!s.ensure_stream()) return false;
+    if (s.ensure_pinned(n_bytes)) {
+        std::memcpy(s.pin_host, h_src, n_bytes);
+        if (cudaMemcpyAsync(d_dst, s.pin_host, n_bytes, cudaMemcpyHostToDevice, s.stream) != cudaSuccess) return false;
+        return cudaStreamSynchronize(s.stream) == cudaSuccess;
+    }
+    if (cudaMemcpyAsync(d_dst, h_src, n_bytes, cudaMemcpyHostToDevice, s.stream) != cudaSuccess) return false;
+    return cudaStreamSynchronize(s.stream) == cudaSuccess;
+}
+
+bool amp_polish_gpu_zero_bytes(void * d_dst, size_t n_bytes) {
+    if (!d_dst || n_bytes == 0) return false;
+    auto & s = get_scratch();
+    std::lock_guard<std::mutex> lk(s.mu);
+    if (!s.ensure_stream()) return false;
+    return cudaMemsetAsync(d_dst, 0, n_bytes, s.stream) == cudaSuccess;
 }
 
 bool amp_polish_gpu_copy_d2d(const float * d_src, float * d_dst, int64_t nel) {
@@ -1930,8 +2204,16 @@ bool amp_polish_gpu_norm_rows_accum(
         !s.ensure_buf(s.d_nr_w,   s.cap_nr_w,   (size_t) tokens)) {
         return false;
     }
-    if (!s.d_nr_stats && cudaMalloc(&s.d_nr_stats, sizeof(DevNormRowStats)) != cudaSuccess) return false;
-    if (!s.h_nr_stats && cudaMallocHost(&s.h_nr_stats, sizeof(DevNormRowStats)) != cudaSuccess) return false;
+    if (!s.d_nr_stats && cudaMalloc(&s.d_nr_stats, sizeof(DevNormRowStats)) != cudaSuccess) {
+        (void) cudaGetLastError();
+        s.d_nr_stats = nullptr;
+        return false;
+    }
+    if (!s.h_nr_stats && cudaMallocHost(&s.h_nr_stats, sizeof(DevNormRowStats)) != cudaSuccess) {
+        (void) cudaGetLastError();
+        s.h_nr_stats = nullptr;
+        return false;
+    }
 
     k_polish_norm_row_lengths<<<(unsigned int) tokens, 256, 0, st>>>(
         d_x, d_dy, tokens, heads, width, s.d_nr_len);

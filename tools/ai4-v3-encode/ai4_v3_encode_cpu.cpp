@@ -3954,8 +3954,14 @@ bool ai4_v3_cpu_encode_tensor_twosided(
         const float * pis,
         const ai4_v3_encode_opts & opts,
         uint8_t * dst, size_t dst_nbytes) {
-    if (!row_plan || row_plan->U_O.empty() || row_plan->M != M || !ai4_v3_is_v3_type(type)) {
+    if (!row_plan || !ai4_v3_is_v3_type(type)) {
         return ai4_v3_cpu_encode_tensor_ex(type, W, M, K, col_plan, pis, opts, dst, dst_nbytes);
+    }
+    if (M <= 0 || row_plan->M != M || row_plan->U_O.size() < (size_t) M * (size_t) M) {
+        fprintf(stderr, "[ai4-v3-cpu] ERROR: malformed non-null row_plan (plan->M=%lld expected=%lld U_O.size()=%zu need=%zu)\n",
+                (long long) row_plan->M, (long long) M, row_plan->U_O.size(),
+                (M > 0) ? (size_t) M * (size_t) M : (size_t) 0);
+        return false;
     }
     if (type == GGML_TYPE_AIT5V_U2_512 || type == GGML_TYPE_AIT4V_U2_512) {
         return aitv_cpu_encode_twosided(type, W, M, K, col_plan, row_plan, pis, opts, dst, dst_nbytes);

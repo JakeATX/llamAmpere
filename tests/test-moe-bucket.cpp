@@ -90,18 +90,24 @@ static int test_cache_layer_resolution() {
     // 1. Looped-model canonical revisit: canonical layer 3 revisited at logical layer 15 MUST return 15 (NOT 3!)
     CHECK(llama_moe_cache_resolve_layer(/*binding_il=*/ 3, /*model_il=*/ 15, N) == 15,
           "looped hot/unsplit revisit must preserve model_il, not collapse to canon[il]");
-    // 2. Looped B2 cold bucket revisit: canonical cold slot N+3 revisited at logical layer 15 MUST return N+15 (NOT N+3!)
-    CHECK(llama_moe_cache_resolve_layer(/*binding_il=*/ (int32_t) (N + 3), /*model_il=*/ 15, N) == (int32_t) (N + 15),
-          "looped cold revisit must preserve model_il + n_model_layers");
+    // 2. Looped N-bucket revisits (buckets 0..7): canonical slot b*N + 3 revisited at logical layer 15 MUST return b*N + 15
+    for (int b = 0; b < LLAMA_MOE_MAX_BUCKETS; ++b) {
+        CHECK(llama_moe_cache_resolve_layer(/*binding_il=*/ (int32_t) ((size_t) b * N + 3), /*model_il=*/ 15, N) == (int32_t) ((size_t) b * N + 15),
+              "looped N-bucket revisit must preserve model_il + bucket * n_model_layers");
+        CHECK(llama_moe_cache_resolve_layer(/*binding_il=*/ (int32_t) ((size_t) b * N + 7), /*model_il=*/ 7, N) == (int32_t) ((size_t) b * N + 7),
+              "non-looped N-bucket lookup must preserve exact bucket * n_model_layers + model_il");
+    }
     // 3. Uncached VRAM-resident tensor (not in bindings -> binding_il == -1) MUST return -1 (zero aliasing!)
     CHECK(llama_moe_cache_resolve_layer(/*binding_il=*/ -1, /*model_il=*/ 5, N) == -1,
           "uncached tensor must return -1 and never alias onto another bucket's layer");
-    // 4. Out-of-bounds model_il MUST return -1
+    // 4. Out-of-bounds model_il or zero n_model_layers MUST return -1
     CHECK(llama_moe_cache_resolve_layer(/*binding_il=*/ 0, /*model_il=*/ -1, N) == -1,
           "negative model_il must return -1");
     CHECK(llama_moe_cache_resolve_layer(/*binding_il=*/ 0, /*model_il=*/ (int32_t) N, N) == -1,
           "OOB model_il must return -1");
-    printf("  [PASS] test_cache_layer_resolution (looped revisits preserve model_il; uncached returns -1)\n");
+    CHECK(llama_moe_cache_resolve_layer(/*binding_il=*/ 0, /*model_il=*/ 0, 0) == -1,
+          "zero n_model_layers must return -1");
+    printf("  [PASS] test_cache_layer_resolution (N-bucket 0..7 + looped revisits; uncached returns -1)\n");
     return 0;
 }
 

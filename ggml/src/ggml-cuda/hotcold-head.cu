@@ -8,6 +8,7 @@
 
 #include "hotcold-head.cuh"
 #include "hotcold-head-ref.h"
+#include "cuda-capture-safe-symbol.cuh"
 #include "ai65-verify-fast.cuh"
 #include "ai65-coop128.cuh"
 #include "../ggml-ai65nl.h"
@@ -201,8 +202,8 @@ static void ensure_outcold_lut(int device) {
         return;
     }
     ggml_cuda_set_device(device);
-    CUDA_CHECK(cudaMemcpyToSymbol(d_outcold_q2_lut, hc_outcold_lut256_host(), 256 * sizeof(uint32_t),
-                                  0, cudaMemcpyHostToDevice));
+    CUDA_CHECK(ggml_cuda_capture_safe_memcpy_to_symbol(
+            d_outcold_q2_lut, hc_outcold_lut256_host(), 256 * sizeof(uint32_t)));
     if (bit != 0u) {
         g_outcold_lut_uploaded.fetch_or(bit, std::memory_order_release);
     }

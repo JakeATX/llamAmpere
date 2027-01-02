@@ -212,11 +212,12 @@ public:
             bool is_nano, bool single_gpu, bool has_host_experts,
             bool op_offload, llama_context_type ctx_type, bool causal_attn,
             bool embeddings, bool training, uint32_t n_seq_max,
-            bool allow_mu = false) {
+            bool allow_mu = false, bool tiered_host_experts = false) {
         return nano_prefill_enabled() &&
                is_nano &&
                single_gpu &&
                has_host_experts &&
+               !tiered_host_experts &&
                op_offload &&
                ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
                causal_attn &&

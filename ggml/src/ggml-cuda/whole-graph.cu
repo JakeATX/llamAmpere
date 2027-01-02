@@ -3,10 +3,12 @@
 #include "allreduce.cuh"
 #include "allreduce-lockstep.cuh"
 #include "common.cuh"
+#include "cuda-device-guard.cuh"
 #include "ggml-backend-impl.h"
 #include "mmvq-q8dense.cuh"
 #include "moe-cache.cuh"
 #include "q8p.cuh"
+#include "q4k-xor8-tc.cuh"
 #include "small-gemv.cuh"
 #include "win-vram.h"
 
@@ -230,6 +232,7 @@ std::mutex                              g_wg_registry_mtx;
 std::vector<ggml_cuda_whole_graph_ctx *> g_wg_registry;
 
 static void wg_sync_all_streams(ggml_cuda_whole_graph_ctx * wg) {
+    const ggml_cuda_device_guard dev_guard;
     for (size_t j = 0; j < wg->backends.size(); ++j) {
         auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(wg->backends[j]->context);
         ggml_cuda_set_device(wg->devices[j]);
@@ -238,6 +241,7 @@ static void wg_sync_all_streams(ggml_cuda_whole_graph_ctx * wg) {
 }
 
 static void wg_destroy_entry_graphs_impl(ggml_cuda_whole_graph_ctx * wg, ggml_cuda_whole_graph_entry & e, bool best_effort) {
+    const ggml_cuda_device_guard dev_guard(best_effort);
     for (size_t j = 0; j < wg->devices.size(); ++j) {
         const int dev = wg->devices[j];
         if (e.execs[j] != nullptr || e.graphs[j] != nullptr) {
@@ -456,6 +460,7 @@ static bool wg_devices_have_capture_headroom(
         const ggml_cuda_whole_graph_ctx   * wg,
         const ggml_cuda_whole_graph_entry & donor,
         const ggml_cgraph                 * logical_cgraph) {
+    const ggml_cuda_device_guard dev_guard;
     static const size_t min_free_bytes = (size_t) std::max(0, wg_env_int("GGML_CUDA_GRAPH_FAST_RECAPTURE_MIN_FREE_MIB", 256)) << 20;
     bool all_vmm = true;
 #if defined(GGML_USE_VMM)
@@ -1107,9 +1112,11 @@ int ggml_backend_cuda_whole_graph_try_compute(
     }
     auto * wg = static_cast<ggml_cuda_whole_graph_ctx *>(wg_ctx_v);
     std::lock_guard<std::mutex> wg_lock(wg->mtx);
+    const ggml_cuda_device_guard dev_guard;
     const size_t n_backends = wg->backends.size();
 
-    if (n_subgraphs <= 1 || logical_cgraph->uid == 0 || logical_cgraph->n_nodes <= 0) {
+    if (n_subgraphs <= 1 || logical_cgraph->uid == 0 || logical_cgraph->n_nodes <= 0 ||
+        ggml_cuda_q4k_xor8_any_enabled()) {
         return 0;
     }
 

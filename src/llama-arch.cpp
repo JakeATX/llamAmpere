@@ -592,6 +592,7 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
     { LLM_KV_DSPARK_MARKOV_RANK,         "%s.dspark.markov_rank"    },
     { LLM_KV_DFLASH_SELECTOR_SOFTCAP_AFTER_CORRECTION, "%s.selector_softcap_after_correction" },
     { LLM_KV_DFLASH_HAS_MARKOV_CONTEXT,                "%s.has_markov_context"                },
+    { LLM_KV_DFLASH_TAP_MODE,                          "%s.tap_mode"                          },
 
 };
 

@@ -266,8 +266,8 @@ static __global__ void flash_attn_ext_sj_kvarn_stream_pv16(
         }
         const float nb0 = acc_bound[0] + (inc0 > 0.0f ? inc0 / acc_scale[0] : 0.0f);
         const float nb1 = acc_bound[1] + (inc1 > 0.0f ? inc1 / acc_scale[1] : 0.0f);
-        const bool need0 = nb0 > 8192.0f;
-        const bool need1 = nb1 > 8192.0f;
+        const bool need0 = nb0 > 8192.0f || (inc0 > 0.0f && acc_scale[0] < 1e-30f);
+        const bool need1 = nb1 > 8192.0f || (inc1 > 0.0f && acc_scale[1] < 1e-30f);
         if (__any_sync(0xFFFFFFFF, need0 || need1)) {
             float r0 = 1.0f, r1 = 1.0f;
             if (need0) {
@@ -412,8 +412,8 @@ static __global__ void flash_attn_ext_sj_kvarn_stream_pv16(
     };
 
     auto make_scaled_p = [&](const float p0, const float p1, const float p2, const float p3) -> T_B {
-        const float inv0 = __fdividef(1.0f, acc_scale[0]);
-        const float inv1 = __fdividef(1.0f, acc_scale[1]);
+        const float inv0 = (p0 != 0.0f || p2 != 0.0f) ? __fdividef(1.0f, acc_scale[0]) : 0.0f;
+        const float inv1 = (p1 != 0.0f || p3 != 0.0f) ? __fdividef(1.0f, acc_scale[1]) : 0.0f;
         T_H pc;
         pc.x[0] = __floats2half2_rn(p0 * inv0, p1 * inv1);
         pc.x[1] = __floats2half2_rn(p2 * inv0, p3 * inv1);
@@ -676,19 +676,22 @@ static __global__ void flash_attn_ext_sj_kvarn_stream_pv16(
                 psum0 += __shfl_xor_sync(0xFFFFFFFF, psum0, off, WARP_SIZE);
                 psum1 += __shfl_xor_sync(0xFFFFFFFF, psum1, off, WARP_SIZE);
             }
-            ensure_pv16_scale(v_abs * psum0, v_abs * psum1);
-            const T_B P = make_scaled_p(kq.x[0], kq.x[1], kq.x[2], kq.x[3]);
+            if (v_abs > 0.0f) {
+                const float v_scale = fmaxf(v_abs, 1.0f);
+                ensure_pv16_scale(v_scale * psum0, v_scale * psum1);
+                const T_B P = make_scaled_p(kq.x[0], kq.x[1], kq.x[2], kq.x[3]);
 
 #pragma unroll
-            for (int c = 0; c < NTC; ++c) {
-                T_A a;
+                for (int c = 0; c < NTC; ++c) {
+                    T_A a;
 #pragma unroll
-                for (int l = 0; l < 4; ++l) {
-                    const int row = 8*(l >> 1) + (lane >> 2);
-                    const int cp  = 8*c + 4*(l & 1) + (lane & 3);
-                    a.x[l] = ggml_cuda_movmatrix(fattn_sj_kvarn_u32_as_half2(exact_word(row, cp)));
+                    for (int l = 0; l < 4; ++l) {
+                        const int row = 8*(l >> 1) + (lane >> 2);
+                        const int cp  = 8*c + 4*(l & 1) + (lane & 3);
+                        a.x[l] = ggml_cuda_movmatrix(fattn_sj_kvarn_u32_as_half2(exact_word(row, cp)));
+                    }
+                    mma(acc16[c], a, P);
                 }
-                mma(acc16[c], a, P);
             }
             sync_split();
         }

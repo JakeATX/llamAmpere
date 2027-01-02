@@ -18,6 +18,8 @@ namespace amp {
 
 // SQNR on i.i.d. N(0,1) rows, 256 x 6656, unweighted (no Hessian), CPU encoder at c4b134f3a. The AI formats rotate
 // with a Hadamard first: Student-t(5) rows measured the same within 0.05 dB, real Glimmer FFN rows within ~0.1 dB.
+// NOTE: Unweighted Gaussian numbers are PLACEHOLDER distortions for allocation; replace with Hessian-weighted
+// relative MSE on real target-model rows (e.g. Stage B Nano rows) before production multi-tier encodes.
 // Floor at R bpw = 6.0206 * R dB. Gaps: AIT2 0.6, AIT3 0.7, AIT4 0.86, AIT5_U 1.3, AI65NL 3.6, AI8H 4.0, k-quants 4.2-4.5.
 AmpFloorFmt amp_floor_fmt(ggml_type type) {
     AmpFloorFmt f;
@@ -76,6 +78,11 @@ AmpFloorFmt amp_floor_fmt(ggml_type type) {
 
 double amp_floor_rel_mse(ggml_type type) {
     return std::pow(10.0, -amp_floor_fmt(type).sqnr_db / 10.0);
+}
+
+double amp_floor_rel_mse_vs_parent(ggml_type type, ggml_type parent_type) {
+    if (type == parent_type) return 0.0;
+    return amp_floor_rel_mse(type);
 }
 
 double amp_floor_pct(ggml_type type) {
@@ -149,6 +156,8 @@ std::string amp_floor_group(const std::string & name) {
 // 19 attn_gate) 0.8%, Q6_K head 0.7%. These priors reproduce that map to within 1 point. They are coarse: the
 // attribution has four buckets, not one number per projection, and layer position matters (full-attention layers
 // and the first/last layers are more sensitive). Replace them with probes or a sensitivity file for real decisions.
+// NOTE: The 2.0 down prior below is a coarse legacy Glimmer fit — do NOT use it as a Nano
+// up/down role multiplier; Nano P5 uses measured per-role raw_trace or explicit per-layer 1:1.
 double amp_floor_default_sens(const std::string & group) {
     if (group == "ffn_up" || group == "ffn_gate" || group == "ffn_up_exps" || group == "ffn_gate_exps" ||
         group == "ffn_gate_up_exps" || group == "ffn_up_shexp" || group == "ffn_gate_shexp") return 1.0;

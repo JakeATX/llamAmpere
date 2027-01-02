@@ -309,6 +309,10 @@ public:
         return std::max<int64_t>(base_b1_min_tokens, max_tokens());
     }
 
+    static bool eligible_for_tier(bool ram_tier_active, bool nvme_tier_enabled) {
+        return !ram_tier_active && !nvme_tier_enabled;
+    }
+
     static bool eligible(const llama_model & model, const llama_cparams & cparams);
 
     llama_moe_dual_prefill(const llama_model & model, ggml_backend_t backend_gpu, const llama_moe_cache * moe_cache);

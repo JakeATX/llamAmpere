@@ -6431,8 +6431,10 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
         case GGML_TYPE_AIT3V2:
         case GGML_TYPE_AIT35V2:
         case GGML_TYPE_AIT25V2:
-        case GGML_TYPE_AIT1V:
+        case GGML_TYPE_AIT1V_T2B:
             return data != NULL && nbytes > 0;
+        case GGML_TYPE_AIT1V:
+            return false; // legacy AIT1V (type 144): may hold incompatible IH4_ROT_0C or pre-split TRI-2B; re-encode as AIT1V_T2B (type 145)
         case GGML_TYPE_TQ3_1S:
         case GGML_TYPE_TQ4_1S:
         case GGML_TYPE_TURBO3_0:

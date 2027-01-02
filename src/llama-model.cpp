@@ -21,6 +21,7 @@
 #include "llama-moe-host-pin-plan.h"
 #include "llama-moe-nvme.h"
 #include "llama-moe-ram-tier.h"
+#include "llama-numa-tp.h"
 
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
@@ -959,12 +960,12 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     static const std::regex pattern_kda_conv1d      ("blk\\.\\d*\\.ssm_conv1d_(q|k|v)\\.weight");
     static const std::regex pattern_kda_gate_b      ("blk\\.\\d*\\.ssm_(f|g)_b\\.weight");
 
-    static const std::regex pattern_ffn_up_weight     ("blk\\.\\d*\\.ffn_up(_exps(_hot|_cold)?)?.weight");
+    static const std::regex pattern_ffn_up_weight     ("blk\\.\\d*\\.ffn_up(_exps(_hot|_cold|_b[0-7])?)?.weight");
     static const std::regex pattern_ffn_up_bias       ("blk\\.\\d*\\.ffn_up(_exps)?.bias");
-    static const std::regex pattern_ffn_gate_weight   ("blk\\.\\d*\\.ffn_gate(_exps(_hot|_cold)?)?.weight");
+    static const std::regex pattern_ffn_gate_weight   ("blk\\.\\d*\\.ffn_gate(_exps(_hot|_cold|_b[0-7])?)?.weight");
     static const std::regex pattern_ffn_gate_bias     ("blk\\.\\d*\\.ffn_gate(_exps)?.bias");
-    static const std::regex pattern_ffn_gate_up_weight("blk\\.\\d*\\.ffn_gate_up(_exps(_hot|_cold)?)?.weight");
-    static const std::regex pattern_ffn_down_weight   ("blk\\.\\d*\\.ffn_down(_exps(_hot|_cold)?)?.weight");
+    static const std::regex pattern_ffn_gate_up_weight("blk\\.\\d*\\.ffn_gate_up(_exps(_hot|_cold|_b[0-7])?)?.weight");
+    static const std::regex pattern_ffn_down_weight   ("blk\\.\\d*\\.ffn_down(_exps(_hot|_cold|_b[0-7])?)?.weight");
     static const std::regex pattern_ffn_down_bias         ("blk\\.\\d*\\.ffn_down.bias");
     static const std::regex pattern_ffn_down_exps_bias    ("blk\\.\\d*\\.ffn_down_exps.bias");
     static const std::regex pattern_ffn_up_shexp_weight   ("blk\\.\\d*\\.ffn_up_shexp.weight");
@@ -1435,8 +1436,17 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             return get_tensor_config_impl(exact_active ? GGML_BACKEND_SPLIT_AXIS_MIRRORED : GGML_BACKEND_SPLIT_AXIS_0);
         }
 
-        // FFN (including [B2] static 2-bucket _exps_hot / _exps_cold tensors)
+        // FFN (including [B2] _exps_hot/_exps_cold and [N-BUCKET] _exps_b0.._b7 tensors)
         auto ffn_down_ref = [&]() -> const char * {
+            static const char * k_dn_bk[LLAMA_MOE_MAX_BUCKETS] = {
+                "ffn_down_exps_b0.weight", "ffn_down_exps_b1.weight", "ffn_down_exps_b2.weight", "ffn_down_exps_b3.weight",
+                "ffn_down_exps_b4.weight", "ffn_down_exps_b5.weight", "ffn_down_exps_b6.weight", "ffn_down_exps_b7.weight",
+            };
+            if (tensor_name.size() >= 10 && tensor_name.compare(tensor_name.size() - 10, 2, "_b") == 0 &&
+                    tensor_name[tensor_name.size() - 8] >= '0' && tensor_name[tensor_name.size() - 8] < '0' + LLAMA_MOE_MAX_BUCKETS &&
+                    tensor_name.compare(tensor_name.size() - 7, 7, ".weight") == 0) {
+                return k_dn_bk[tensor_name[tensor_name.size() - 8] - '0'];
+            }
             if (tensor_name.size() >= 11 && tensor_name.compare(tensor_name.size() - 11, 11, "_hot.weight") == 0) {
                 return "ffn_down_exps_hot.weight";
             }
@@ -1710,7 +1720,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         if (ggml_ai4_rate(type) != 0 || type == GGML_TYPE_AIF25_U || type == GGML_TYPE_AIF25_U2 || type == GGML_TYPE_AIF175_U2 ||
                 type == GGML_TYPE_AIF25_U2_512 || type == GGML_TYPE_AIT5V_U2_512 || type == GGML_TYPE_AIT4V_U2_512 || type == GGML_TYPE_AI65NL ||
                 type == GGML_TYPE_AIT2V || type == GGML_TYPE_AIT25V || type == GGML_TYPE_AIT3V || type == GGML_TYPE_AIT35V ||
-                type == GGML_TYPE_AIT175V || type == GGML_TYPE_AIT3V2 || type == GGML_TYPE_AIT35V2 || type == GGML_TYPE_AIT25V2 || type == GGML_TYPE_AIT1V) {
+                type == GGML_TYPE_AIT175V || type == GGML_TYPE_AIT3V2 || type == GGML_TYPE_AIT35V2 || type == GGML_TYPE_AIT25V2 || type == GGML_TYPE_AIT1V_T2B) {
             if (axis == 1) {
                 return 16;
             }
@@ -2084,7 +2094,8 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                  std::regex_match(tensor_name, pattern_ffn_down_weight)) &&
                 (tensor_name.find("_exps.") != std::string::npos ||
                  tensor_name.find("_exps_hot.") != std::string::npos ||
-                 tensor_name.find("_exps_cold.") != std::string::npos);
+                 tensor_name.find("_exps_cold.") != std::string::npos ||
+                 tensor_name.find("_exps_b") != std::string::npos);
         if (is_shexp ||
                 std::regex_match(tensor_name, pattern_ffn_up_weight) || std::regex_match(tensor_name, pattern_ffn_up_bias) ||
                 std::regex_match(tensor_name, pattern_ffn_gate_weight) || std::regex_match(tensor_name, pattern_ffn_gate_bias) ||
@@ -2109,6 +2120,14 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                     {"ffn_gate_exps.weight", 1}, {"ffn_up_exps.weight", 1}, {"ffn_gate_up_exps.weight", 1}, {"ffn_down_exps.weight", 0},
                     {"ffn_gate_exps_hot.weight", 1}, {"ffn_up_exps_hot.weight", 1}, {"ffn_gate_up_exps_hot.weight", 1}, {"ffn_down_exps_hot.weight", 0},
                     {"ffn_gate_exps_cold.weight", 1}, {"ffn_up_exps_cold.weight", 1}, {"ffn_gate_up_exps_cold.weight", 1}, {"ffn_down_exps_cold.weight", 0},
+                    {"ffn_gate_exps_b0.weight", 1}, {"ffn_up_exps_b0.weight", 1}, {"ffn_gate_up_exps_b0.weight", 1}, {"ffn_down_exps_b0.weight", 0},
+                    {"ffn_gate_exps_b1.weight", 1}, {"ffn_up_exps_b1.weight", 1}, {"ffn_gate_up_exps_b1.weight", 1}, {"ffn_down_exps_b1.weight", 0},
+                    {"ffn_gate_exps_b2.weight", 1}, {"ffn_up_exps_b2.weight", 1}, {"ffn_gate_up_exps_b2.weight", 1}, {"ffn_down_exps_b2.weight", 0},
+                    {"ffn_gate_exps_b3.weight", 1}, {"ffn_up_exps_b3.weight", 1}, {"ffn_gate_up_exps_b3.weight", 1}, {"ffn_down_exps_b3.weight", 0},
+                    {"ffn_gate_exps_b4.weight", 1}, {"ffn_up_exps_b4.weight", 1}, {"ffn_gate_up_exps_b4.weight", 1}, {"ffn_down_exps_b4.weight", 0},
+                    {"ffn_gate_exps_b5.weight", 1}, {"ffn_up_exps_b5.weight", 1}, {"ffn_gate_up_exps_b5.weight", 1}, {"ffn_down_exps_b5.weight", 0},
+                    {"ffn_gate_exps_b6.weight", 1}, {"ffn_up_exps_b6.weight", 1}, {"ffn_gate_up_exps_b6.weight", 1}, {"ffn_down_exps_b6.weight", 0},
+                    {"ffn_gate_exps_b7.weight", 1}, {"ffn_up_exps_b7.weight", 1}, {"ffn_gate_up_exps_b7.weight", 1}, {"ffn_down_exps_b7.weight", 0},
                   })
                 : ai_layer_req(il, {{"ffn_gate.weight", 1}, {"ffn_up.weight", 1}, {"ffn_gate_up.weight", 1}, {"ffn_down.weight", 0}});
             const int64_t blck_size_perf = std::lcm(std::lcm(blck_size, ink_nvfp4_64 ? int64_t(64) : int64_t(128)), ffn_ai_req);
@@ -2304,7 +2323,8 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
              std::regex_match(tensor_name, pattern_ffn_gate_up_weight) ||
              std::regex_match(tensor_name, pattern_ffn_down_weight)) &&
             (tensor_name.find("_exps_hot.") != std::string::npos ||
-             tensor_name.find("_exps_cold.") != std::string::npos);
+             tensor_name.find("_exps_cold.") != std::string::npos ||
+             tensor_name.find("_exps_b") != std::string::npos);
     if ((is_shexp_tensor || is_bucket_exps_tensor) && tc.axis >= 0 && tc.axis < GGML_MAX_DIMS) {
         const int64_t blck_s = ggml_blck_size(tc.tensor_axis_0->type);
         const std::vector<std::pair<int64_t, uint32_t>> segs_s = get_split_segments(tc.axis, tc.il);
@@ -2845,6 +2865,9 @@ struct llama_model::impl {
     bool has_tensor_overrides;
 
     std::vector<float> tensor_split_owned;
+
+    // last: unregistered before the weights they were copied from are freed
+    llama_numa_tp_shards numa_tp_shards;
 };
 
 bool llama_prec_policy::apply(ggml_tensor * res, const ggml_tensor * w) const {
@@ -4075,7 +4098,12 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         __func__, load_mode_name);
 
     // build a list of buffer types for the CPU and GPU devices
-    pimpl->cpu_buft_list = make_cpu_buft_list(devices, params.use_extra_bufts, params.no_host);
+    // fork: --numa tp shards the plain row layout, which a repacked weight does not have
+    const bool numa_tp = llama_numa_tp() != nullptr;
+    if (numa_tp && params.use_extra_bufts) {
+        LLAMA_LOG_INFO("%s: --numa tp: weight repacking is off\n", __func__);
+    }
+    pimpl->cpu_buft_list = make_cpu_buft_list(devices, params.use_extra_bufts && !numa_tp, params.no_host);
     for (const auto & dev : devices) {
         buft_list_t buft_list = make_gpu_buft_list(dev.dev, split_mode, tensor_split);
         // add CPU buffer types as a fallback
@@ -5197,7 +5225,19 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         llama_q8p_prepare(q8p_ctxs, ml.non_matmul_tensors);
     }
 
+    // after every step that may still change the host weights
+    const char * ink_arena_env = getenv("LLAMA_INK_HOST_ARENA"); // llama_ink_host_prepare will move the experts
+    const bool ink_arena_forced = ink_arena_env != nullptr && atoi(ink_arena_env) != 0;
+    const bool experts_managed = ink_arena_forced || pimpl->moe_arena != nullptr || llama_moe_nvme_enabled() || llama_moe_ram_tier_global() != nullptr;
+    // a GPU may still upload weights from the mapping (op offload, expert cache, prompt streaming)
+    const bool drop_source = ml.use_mmap && !use_mlock && devices.empty();
+    pimpl->numa_tp_shards.create(tensors_by_name, experts_managed, drop_source);
+
     return true;
+}
+
+void llama_model::release_numa_tp_shards() {
+    llama_numa_tp_shards::invalidate(tensors_by_name);
 }
 
 // [HEAD2] LLAMA_HEAD2=1|2 (default off): relayout a Q8_0 output head into bit planes for the exact two-stage head of
@@ -5668,6 +5708,15 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
             for (const char * kind : kinds) {
                 const std::string suffix = std::string(kind) + ".weight";
                 if (name.compare(pos, std::string::npos, suffix) == 0) {
+                    return true;
+                }
+            }
+            for (const char * exps_kind : { "ffn_gate_exps_b", "ffn_up_exps_b", "ffn_down_exps_b", "ffn_gate_up_exps_b" }) {
+                const size_t klen = std::strlen(exps_kind);
+                if (name.size() == pos + klen + 8 &&
+                        name.compare(pos, klen, exps_kind) == 0 &&
+                        name[pos + klen] >= '0' && name[pos + klen] < '0' + LLAMA_MOE_MAX_BUCKETS &&
+                        name.compare(pos + klen + 1, 7, ".weight") == 0) {
                     return true;
                 }
             }
@@ -8458,6 +8507,7 @@ bool llama_type_is_trellis_or_ampint(enum ggml_type type) {
         case GGML_TYPE_AIT35V2:
         case GGML_TYPE_AIT25V2:
         case GGML_TYPE_AIT1V:
+        case GGML_TYPE_AIT1V_T2B:
         // AmpInteger rotated integer and Irwin-Hall V3 formats
         case GGML_TYPE_AI8H:
         case GGML_TYPE_S4G64:

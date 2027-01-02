@@ -1309,6 +1309,7 @@ struct ProbePosExact {
     double                    entropy    = 0.0; // Shannon entropy H(p_base) in nats
     int32_t                   base_top   = 0;
     float                     base_p_top = 0.0f;
+    AmpProbeFlipRef           flip_ref;
 };
 
 static const char * probe_metric_name(AmpProbeMetric m) {
@@ -1328,7 +1329,9 @@ static void build_exact_ref(
         AmpProbeMetric metric,
         const kld_topk::sampler_params & sp,
         ProbePosExact & out,
-        bool compute_entropy = false) {
+        bool compute_entropy = false,
+        bool compute_q_flip = false,
+        const AmpMarginGate * flip_gate = nullptr) {
     float max_l = (n_vocab > 0) ? logits[0] : -1e30f;
     int32_t max_id = 0;
     for (int i = 1; i < n_vocab; ++i) {
@@ -1344,6 +1347,12 @@ static void build_exact_ref(
     const double lse = (double) max_l + std::log(std::max(sum_exp, 1e-30));
     out.base_top   = max_id;
     out.base_p_top = (n_vocab > 0) ? (float) std::exp((double) max_l - lse) : 0.0f;
+    if (compute_q_flip) {
+        const AmpMarginGate g = flip_gate ? *flip_gate : AmpMarginGate{};
+        amp_build_probe_flip_ref(logits, (int32_t) n_vocab, g, out.flip_ref);
+    } else {
+        out.flip_ref = {};
+    }
     out.entropy = 0.0;
     if (compute_entropy) {
         double ent = 0.0;
@@ -2558,8 +2567,16 @@ std::vector<AmpCalibDocSplit> amp_split_calib_text_docs_with_delims(const std::s
         return out;
     };
 
-    std::vector<AmpCalibDocSplit> docs = split_on_delims(text, { "<|amp_doc|>", "<|end_of_text|>", "<|endoftext|>", "\n\n\n" });
-    if (split_paragraphs && docs.size() < 8u && text.size() >= 8192u) {
+    const bool has_explicit_ctrl_delim =
+        text.find("<|amp_doc|>") != std::string::npos ||
+        text.find("<|end_of_text|>") != std::string::npos ||
+        text.find("<|endoftext|>") != std::string::npos;
+    // When explicit document/EOS control delimiters are present, split ONLY on them so
+    // whole documents (e.g. Python files with blank-line "\n\n\n" spacing) stay intact.
+    std::vector<AmpCalibDocSplit> docs = has_explicit_ctrl_delim
+        ? split_on_delims(text, { "<|amp_doc|>", "<|end_of_text|>", "<|endoftext|>" })
+        : split_on_delims(text, { "<|amp_doc|>", "<|end_of_text|>", "<|endoftext|>", "\n\n\n" });
+    if (!has_explicit_ctrl_delim && split_paragraphs && docs.size() < 8u && text.size() >= 8192u) {
         std::vector<AmpCalibDocSplit> dash_docs = split_on_delims(text, { "<|amp_doc|>", "<|end_of_text|>", "<|endoftext|>", "\n\n---\n\n", "\n\n\n" });
         if (dash_docs.size() > docs.size()) {
             docs = std::move(dash_docs);
@@ -2893,7 +2910,7 @@ std::string amp_compute_cal_cache_hex(
         const std::array<uint8_t, 32> & model_sha,
         const AmpCalOptions & opts) {
     Sha256 s;
-    s.update_str("amp-autocal-v11");
+    s.update_str("amp-autocal-v12"); // bumped for whole-doc delimiter splitting & achievable deep-ctx floor
     s.update(model_sha.data(), 32);
     if (!opts.ple_path.empty()) {
         s.update_str("ple:");
@@ -2997,6 +3014,18 @@ std::string amp_compute_cal_cache_hex(
     if (opts.tmask) {
         s.update_str("tmask-v1:"); // EXTREV-MTOKLOSS: only hashed when on, so flag-off keys are unchanged
     }
+    if (std::getenv("AMP_CAL_PROBE_NO_TILT") != nullptr) {
+        s.update_str("probe-no-tilt-v1:");
+    }
+    if (opts.compute_q_flip) {
+        s.update_str("qflip-v1:");
+        s.update_pod(opts.flip_margin_gate.sigma0);
+        s.update_pod(opts.flip_margin_gate.nu);
+        s.update_pod(opts.flip_margin_gate.p_lo);
+        s.update_pod(opts.flip_margin_gate.p_hi);
+        s.update_pod(opts.flip_margin_gate.top_k);
+        s.update_pod(opts.flip_margin_gate.m_cut_mult);
+    }
     return Sha256::to_hex(s.finish());
 }
 
@@ -3008,7 +3037,7 @@ namespace {
 // The header is a SHA-256 over everything that determines what is measured (model, plan, Pass 1 evidence incl. every Hessian diagonal, probe settings and the
 // actual probe tokens/positions, candidate list, --reuse-hess source): a journal for any other evidence is moved aside (.stale), never reused.
 struct ProbeJournal {
-    struct Rec { double delta = 0.0, trim1 = 0.0, flip = 0.0, lever = 0.0; bool has_p90 = false; int32_t layer = -1; uint64_t ntok = 0; };
+    struct Rec { double delta = 0.0, trim1 = 0.0, flip = 0.0, lever = 0.0, q_flip = 0.0; bool has_p90 = false, has_q_flip = false; int32_t layer = -1; uint64_t ntok = 0; };
     std::string path, err;
     std::unordered_map<std::string, Rec> done;
     bool have_baseline = false; double base_unpert = 0.0;
@@ -3080,13 +3109,15 @@ struct ProbeJournal {
                 const auto t = split(payload);
                 long long a1 = 0, a2 = 0; double d0 = 0, d1 = 0, d2 = 0;
                 if (t.size() == 3 && t[0] == "B" && num(t[1], d0) && d0 >= 0.0 && inum(t[2], a1) && (uint64_t) a1 == expect_ntok && !have_baseline) { have_baseline = true; base_unpert = d0; }
-                else if ((t.size() == 8 || t.size() == 9) && t[0] == "R" && have_baseline && num(t[2], d0) && d0 >= 0.0 && inum(t[3], a1) && inum(t[4], a2) && (uint64_t) a2 == expect_ntok &&
+                else if ((t.size() == 8 || t.size() == 9 || t.size() == 10) && t[0] == "R" && have_baseline && num(t[2], d0) && d0 >= 0.0 && inum(t[3], a1) && inum(t[4], a2) && (uint64_t) a2 == expect_ntok &&
                          num(t[5], d1) && d1 >= 0.0 && num(t[6], d2) && d2 >= 0.0 && d2 <= 1.0 && (t[7] == "0" || t[7] == "1") && !done.count(t[1])) {
                     const auto cit = candidates.find(t[1]);
                     if (cit == candidates.end() || (long long) cit->second != a1) break;   // not a candidate of this run / another layer
-                    double lever = 0.0;
-                    if (t.size() == 9 && (!num(t[8], lever) || lever < 0.0)) break;
+                    double lever = 0.0, qf = 0.0;
+                    if (t.size() >= 9 && (!num(t[8], lever) || lever < 0.0)) break;
+                    if (t.size() == 10 && (!num(t[9], qf) || qf < 0.0)) break;
                     Rec r; r.delta = d0; r.layer = (int32_t) a1; r.ntok = (uint64_t) a2; r.trim1 = d1; r.flip = d2; r.has_p90 = (t[7] == "1"); r.lever = lever;
+                    r.has_q_flip = (t.size() == 10); r.q_flip = qf;
                     done[t[1]] = r;
                 } else break;
                 pos = e + 1; valid_end = pos;
@@ -3149,8 +3180,16 @@ struct ProbeJournal {
         have_baseline = true; base_unpert = unpert; return true;
     }
     // lever: realized strength gap of a differenced probe over the reference strength (0 = not differenced or unknown)
-    bool add(const std::string & name, double delta, int32_t layer, uint64_t ntok, double trim1, double flip, bool has_p90, double lever) {
-        char b[512]; std::snprintf(b, sizeof(b), "R\t%s\t%.17g\t%d\t%llu\t%.17g\t%.17g\t%d\t%.17g", name.c_str(), delta, (int) layer, (unsigned long long) ntok, trim1, flip, has_p90 ? 1 : 0, lever);
+    bool add(const std::string & name, double delta, int32_t layer, uint64_t ntok, double trim1, double flip, bool has_p90, double lever,
+             bool has_q_flip = false, double q_flip = 0.0) {
+        char b[640];
+        if (has_q_flip) {
+            std::snprintf(b, sizeof(b), "R\t%s\t%.17g\t%d\t%llu\t%.17g\t%.17g\t%d\t%.17g\t%.17g",
+                          name.c_str(), delta, (int) layer, (unsigned long long) ntok, trim1, flip, has_p90 ? 1 : 0, lever, q_flip);
+        } else {
+            std::snprintf(b, sizeof(b), "R\t%s\t%.17g\t%d\t%llu\t%.17g\t%.17g\t%d\t%.17g",
+                          name.c_str(), delta, (int) layer, (unsigned long long) ntok, trim1, flip, has_p90 ? 1 : 0, lever);
+        }
         return write_line(b);
     }
     ~ProbeJournal() { if (f) std::fclose(f); }
@@ -3259,12 +3298,20 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
         // Every option that changes the accumulated numbers. Probe/threads/ngl options are deliberately absent: they do not touch Pass 1 state.
         char b[640];
         std::snprintf(b, sizeof(b), "n_tokens=%lld;chunk=%d;legacy_mix=%d;deep_frac=%.17g;deep_ctx=%d;layers=%d:%d;compact=%d;max_full_k=%lld;moe_small_k=%lld;"
-                      "struct_w=%.17g;all_outputs=%d;self_gen=%d:%lld;calib_file=%d;calalg=3",
+                      "struct_w=%.17g;all_outputs=%d;self_gen=%d:%lld;calib_file=%d;calalg=4",
                       (long long) opts.n_tokens, (int) opts.chunk_size, (int) opts.legacy_mix, opts.deep_frac, (int) opts.deep_ctx_len,
                       (int) opts.cal_layer_min, (int) opts.cal_layer_max, (int) opts.compact_cal, (long long) opts.max_full_k,
                       (long long) opts.moe_small_k_cap, std::clamp(opts.structural_token_weight, 1.0, 16.0), (int) opts.cal_all_outputs,
                       (int) opts.self_gen, (long long) (opts.self_gen ? opts.self_gen_tokens : 0), (int) !opts.calib_text_path.empty());
         std::string c(b);
+        if (opts.depth_sched.enabled) {
+            char db[160];
+            std::snprintf(db, sizeof(db), ";depth_sched=1:%d:%d:%d",
+                          (int) opts.depth_sched.min_pos, (int) opts.depth_sched.max_pos, (int) opts.depth_win);
+            c += db;
+        }
+        if (opts.moe_pool_aligned) c += ";moe_pool_aligned=1";
+        if (std::getenv("AMP_CAL_PROBE_NO_TILT") != nullptr) c += ";probe_no_tilt=1";
         if (hessdown) c += ";hessdown=" + hd_selection_digest(hd_sel) + ";hd_buf=" + std::to_string(opts.hessdown_buf_rows);   // buf size changes fp32 rounding
         return c;
     };
@@ -5687,6 +5734,18 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
             deg += "  - " + std::to_string((unsigned long long) sum.repeated_tokens) + " of " + std::to_string((unsigned long long) total_toks) + " calibration tokens are repeats: the corpus holds only " + std::to_string((unsigned long long) sum.unique_source_tokens) + " unique tokens\n";
         if (sum.deep_shortfall_tokens > 0)
             deg += "  - the deep-context slice got " + std::to_string((unsigned long long) deep_toks) + " of " + std::to_string((long long) deep_wanted) + " requested tokens (replaced by ordinary short/medium samples)\n";
+        // Floor is half of the *achievable* deep context (capped by n_ctx_train and deep_wanted),
+        // not half of an unreachable requested --deep-ctx (e.g., 100K on a 40K model or small token run).
+        const int32_t raw_ctx_train = llama_model_n_ctx_train(model);
+        const int32_t eff_ctx_train = (raw_ctx_train > 0) ? raw_ctx_train : opts.deep_ctx_len;
+        const int32_t max_achievable_deep = std::max<int32_t>(1, (int32_t) std::min<int64_t>({
+            (int64_t) opts.deep_ctx_len,
+            (int64_t) eff_ctx_train,
+            deep_wanted > 0 ? deep_wanted : (int64_t) opts.deep_ctx_len,
+            131072LL }));
+        const int32_t deep_depth_floor = std::max<int32_t>(1, max_achievable_deep / 2);
+        if (want_deep && deep_wanted > 0 && !depth_on && sum.deep_ctx_achieved < deep_depth_floor)
+            deg += "  - achieved deep-context depth " + std::to_string(sum.deep_ctx_achieved) + " is below required floor " + std::to_string(deep_depth_floor) + " (half of achievable " + std::to_string(max_achievable_deep) + ")\n";
         std::string hard;   // never authorised by --allow-degraded-cal: repeated evidence and missing deep evidence are different things
         if (opts.require_deep && deep_wanted > 0 && ((int64_t) deep_toks < deep_wanted || sum.deep_ctx_achieved < std::max<int32_t>(1, opts.deep_ctx_len / 2)))
             hard += "  - --require-deep: deep slice " + std::to_string((unsigned long long) deep_toks) + "/" + std::to_string((long long) deep_wanted) + " tokens at achieved depth " + std::to_string(sum.deep_ctx_achieved) + " (needs >= " + std::to_string(std::max<int32_t>(1, opts.deep_ctx_len / 2)) + ")\n";
@@ -5864,6 +5923,8 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
     }
     bool probe_incomplete = false, probe_io_fatal = false, probe_journal_used = false;   // an incomplete probe table is never silent (see below)
     std::string probe_incomplete_why, probe_fatal_msg;
+    struct QFlipSidecarRow { std::string name; int32_t layer_idx = -1; double q_flip = 0.0; };
+    std::vector<QFlipSidecarRow> qflip_sidecar_rows;
     if (opts.run_probe && opts.probe_tokens > 0) {
         const int32_t p_chunk = std::max<int32_t>(32, opts.probe_chunk);
         const int n_vocab = llama_vocab_n_tokens(vocab);
@@ -6109,6 +6170,7 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
                 std::vector<double>  pos_weights;
                 std::vector<float>   pos_p_top;
                 std::vector<uint8_t> pos_same_top;
+                std::vector<double>  pos_q_flips;
                 if ((kld_out || diag_out) && refs_in) {
                     pos_klds.reserve(refs_in->size());
                     pos_weights.reserve(refs_in->size());
@@ -6116,6 +6178,7 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
                 if (diag_out && refs_in) {
                     pos_p_top.reserve(refs_in->size());
                     pos_same_top.reserve(refs_in->size());
+                    pos_q_flips.reserve(refs_in->size());
                 }
                 size_t ref_idx = 0;
                 size_t ci = 0;
@@ -6175,7 +6238,8 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
                         for (int vi = 0; vi < n_vocab; ++vi) if (!std::isfinite(logits[vi])) return false;   // a broken forward is a failed pass, never a measurement
                         if (refs_out) {
                             ProbePosExact ref;
-                            build_exact_ref(logits, n_vocab, opts.probe_metric, probe_sp, ref, need_ent);
+                            build_exact_ref(logits, n_vocab, opts.probe_metric, probe_sp, ref, need_ent,
+                                            opts.compute_q_flip, &opts.flip_margin_gate);
                             refs_out->push_back(std::move(ref));
                         } else if (refs_in && ref_idx < refs_in->size()) {
                             double pw = 1.0;
@@ -6201,6 +6265,9 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
                             if (diag_out) {
                                 pos_p_top.push_back((*refs_in)[ref_idx].base_p_top);
                                 pos_same_top.push_back(q_top == (*refs_in)[ref_idx].base_top ? 1u : 0u);
+                                if (opts.compute_q_flip) {
+                                    pos_q_flips.push_back(amp_eval_probe_q_flip(logits, (int32_t) n_vocab, (*refs_in)[ref_idx].flip_ref));
+                                }
                             }
                         }
                         ++ref_idx;
@@ -6216,7 +6283,8 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
                     }
                 }
                 if (diag_out && refs_in) {
-                    *diag_out = amp_compute_kld_diag(pos_klds, pos_p_top, pos_same_top);
+                    *diag_out = amp_compute_kld_diag(pos_klds, pos_p_top, pos_same_top,
+                                                     opts.compute_q_flip ? &pos_q_flips : nullptr);
                 }
                 return true;
             };
@@ -6283,6 +6351,7 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
                 std::vector<double>  pos_weights;
                 std::vector<float>   pos_p_top;
                 std::vector<uint8_t> pos_same_top;
+                std::vector<double>  pos_q_flips;
                 size_t ref_idx = 0;
                 const bool need_ent = (probe_ent_w > 1.0 + 1e-6);
                 for (size_t di = 0; di < dprobe_snaps.size(); ++di) {
@@ -6320,7 +6389,8 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
                             if (!logits) return false;
                             if (refs_out) {
                                 ProbePosExact ref;
-                                build_exact_ref(logits, n_vocab, opts.probe_metric, probe_sp, ref, need_ent);
+                                build_exact_ref(logits, n_vocab, opts.probe_metric, probe_sp, ref, need_ent,
+                                                opts.compute_q_flip, &opts.flip_margin_gate);
                                 refs_out->push_back(std::move(ref));
                             } else if (refs_in && ref_idx < refs_in->size()) {
                                 double pw = 1.0;
@@ -6344,6 +6414,9 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
                                 if (diag_out) {
                                     pos_p_top.push_back((*refs_in)[ref_idx].base_p_top);
                                     pos_same_top.push_back(q_top == (*refs_in)[ref_idx].base_top ? 1u : 0u);
+                                    if (opts.compute_q_flip) {
+                                        pos_q_flips.push_back(amp_eval_probe_q_flip(logits, (int32_t) n_vocab, (*refs_in)[ref_idx].flip_ref));
+                                    }
                                 }
                             }
                             ++ref_idx;
@@ -6360,7 +6433,8 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
                     }
                 }
                 if (diag_out && refs_in) {
-                    *diag_out = amp_compute_kld_diag(pos_klds, pos_p_top, pos_same_top);
+                    *diag_out = amp_compute_kld_diag(pos_klds, pos_p_top, pos_same_top,
+                                                     opts.compute_q_flip ? &pos_q_flips : nullptr);
                 }
                 return true;
             };
@@ -6539,6 +6613,16 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
                         }
                     }
                     if (reuse_hess) jk.update(reuse_reader.meta_toc_sha256().data(), 32);   // the source calibration
+                    if (std::getenv("AMP_CAL_PROBE_NO_TILT") != nullptr) jk.update_str("probe-no-tilt-v1");
+                    if (opts.compute_q_flip) {
+                        jk.update_str("qflip-v1:");
+                        jk.update(&opts.flip_margin_gate.sigma0, sizeof(opts.flip_margin_gate.sigma0));
+                        jk.update(&opts.flip_margin_gate.nu, sizeof(opts.flip_margin_gate.nu));
+                        jk.update(&opts.flip_margin_gate.p_lo, sizeof(opts.flip_margin_gate.p_lo));
+                        jk.update(&opts.flip_margin_gate.p_hi, sizeof(opts.flip_margin_gate.p_hi));
+                        jk.update(&opts.flip_margin_gate.top_k, sizeof(opts.flip_margin_gate.top_k));
+                        jk.update(&opts.flip_margin_gate.m_cut_mult, sizeof(opts.flip_margin_gate.m_cut_mult));
+                    }
                     for (size_t ci = 0; ci < cand_indices.size(); ++ci) {
                         if (cand_is_selected(ci)) jk.update_str(meta.topology.tensors[cand_indices[ci]].name + "\n");
                     }
@@ -6614,6 +6698,10 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
                         auto jit = pj.done.find(tr.name);
                         if (jit != pj.done.end()) {
                             ++resumed_probes;
+                            if (opts.compute_q_flip && jit->second.has_q_flip &&
+                                std::isfinite(jit->second.q_flip) && jit->second.q_flip >= 0.0) {
+                                qflip_sidecar_rows.push_back({ tr.name, tr.layer_idx, jit->second.q_flip });
+                            }
                             const double dk = jit->second.delta;
                             if (below_floor(dk, jit->second.lever)) {
                                 ++skipped_floor;
@@ -6693,12 +6781,14 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
                     };
                     probe_ok = run_noisy(&delta_kld, &pdiag);
                     double lever = 0.0;
+                    double eff_qflip = opts.compute_q_flip ? std::max(0.0, pdiag.q_flip - base_diag.q_flip) : 0.0;
                     if (probe_ok && std::isfinite(delta_kld) && opts.probe_diff_mult > 1.0) {
                         const double delta_lo = delta_kld;
                         auto measure_slope = [&](double strength) {
                             double delta_hi = 0.0, realized_hi = 0.0;
+                            AmpProbeDiagMetrics pdiag_hi;
                             if (!perturb_tensor_bytes(w, clean_bytes, h_diag_ptr, strength, noisy_bytes, cb_ctx.n_threads, realized_hi) ||
-                                !run_noisy(&delta_hi, nullptr) || !std::isfinite(delta_hi)) return false;
+                                !run_noisy(&delta_hi, opts.compute_q_flip ? &pdiag_hi : nullptr) || !std::isfinite(delta_hi)) return false;
                             const double slope = amp_probe_slope(delta_lo, delta_hi, realized_lo, realized_hi, opts.probe_rel_mse);
                             if (!std::isfinite(slope)) return false;
                             if (opts.verbose) {
@@ -6707,6 +6797,12 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
                             }
                             delta_kld = unpert_kld + std::max(0.0, slope);
                             lever = std::max(0.0, realized_hi - realized_lo) / opts.probe_rel_mse;
+                            if (opts.compute_q_flip) {
+                                const double qf_slope = amp_probe_slope(pdiag.q_flip, pdiag_hi.q_flip, realized_lo, realized_hi, opts.probe_rel_mse);
+                                if (std::isfinite(qf_slope)) {
+                                    eff_qflip = std::max(0.0, qf_slope);
+                                }
+                            }
                             return true;
                         };
                         const double high = opts.probe_rel_mse * opts.probe_diff_mult;
@@ -6714,10 +6810,11 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
                         const double retry = probe_ok ? amp_probe_retry_strength(delta_kld - unpert_kld, amp_probe_slope_floor(noise_floor, lever), high) : 0.0;
                         if (retry > 0.0) {
                             // a failed retry keeps the first slope
-                            const double first_delta = delta_kld, first_lever = lever;
+                            const double first_delta = delta_kld, first_lever = lever, first_qflip = eff_qflip;
                             if (!measure_slope(retry)) {
                                 delta_kld = first_delta;
                                 lever = first_lever;
+                                eff_qflip = first_qflip;
                             }
                         }
                     }
@@ -6726,7 +6823,12 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
                         ++n_failed;
                         push_probe_status(tr, AMP_PROBE_PERTURB_FAIL, 0.0);
                     } else {
-                        if (pj.f && !pj.add(tr.name, delta_kld, tr.layer_idx, (uint64_t) base_refs.size(), pdiag.trim1_kld, pdiag.flip_p90_rate, pdiag.n_p90 > 0, lever)) {
+                        if (opts.compute_q_flip && std::isfinite(eff_qflip) && eff_qflip >= 0.0) {
+                            qflip_sidecar_rows.push_back({ tr.name, tr.layer_idx, eff_qflip });
+                        }
+                        if (pj.f && !pj.add(tr.name, delta_kld, tr.layer_idx, (uint64_t) base_refs.size(),
+                                            pdiag.trim1_kld, pdiag.flip_p90_rate, pdiag.n_p90 > 0, lever,
+                                            opts.compute_q_flip, eff_qflip)) {
                             printf("[llama-amp-cal] WARNING *** probe journal write failed (%s) ***\n", pj.err.c_str());
                             if (opts.ckpt_strict) { probe_io_fatal = true; probe_fatal_msg = "--ckpt-strict: probe journal write failed (" + pj.err + ")"; }
                         }
@@ -6904,11 +7006,52 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
         sum.error_msg = io_err;
         return sum;
     }
+    bool qflip_sidecar_ok = true;
+    if (opts.compute_q_flip && !qflip_sidecar_rows.empty()) {
+        // Persist durable Mode-A Q_flip sidecar next to the finalized .ampcal before temporary .probes journal cleanup.
+        const std::filesystem::path qf_dst(out_eff + ".qflip.tsv");
+        const std::filesystem::path qf_tmp = make_unique_tmp_path(qf_dst);
+        std::ofstream qofs(qf_tmp, std::ios::binary | std::ios::trunc);
+        if (!qofs) {
+            qflip_sidecar_ok = false;
+            fprintf(stderr, "[llama-amp-cal] ERROR: cannot open temp Mode-A Q_flip sidecar '%s'\n", qf_tmp.string().c_str());
+        } else {
+            char gbuf[256];
+            std::snprintf(gbuf, sizeof(gbuf), "%.17g,%.17g,%.17g,%.17g,%d,%.17g",
+                          opts.flip_margin_gate.sigma0, opts.flip_margin_gate.nu,
+                          opts.flip_margin_gate.p_lo, opts.flip_margin_gate.p_hi,
+                          (int) opts.flip_margin_gate.top_k, opts.flip_margin_gate.m_cut_mult);
+            qofs << "# model_sha=" << Sha256::to_hex(meta.model_sha256) << "\n";
+            qofs << "# gate=" << gbuf << "\n";
+            qofs << "tensor_name\tlayer\tq_flip\n";
+            char rbuf[64];
+            for (const auto & row : qflip_sidecar_rows) {
+                std::snprintf(rbuf, sizeof(rbuf), "%.17g", row.q_flip);
+                qofs << row.name << "\t" << row.layer_idx << "\t" << rbuf << "\n";
+            }
+            qofs.flush();
+            const bool q_ok = qofs.good();
+            qofs.close();
+            if (q_ok && atomic_replace_file(qf_tmp, qf_dst)) {
+                printf("[llama-amp-cal] Mode-A Q_flip sidecar (%zu tensors) -> %s\n",
+                       qflip_sidecar_rows.size(), qf_dst.string().c_str());
+            } else {
+                qflip_sidecar_ok = false;
+                std::error_code ecq;
+                std::filesystem::remove(qf_tmp, ecq);
+                fprintf(stderr, "[llama-amp-cal] ERROR: failed writing Mode-A Q_flip sidecar '%s'\n", qf_dst.string().c_str());
+            }
+        }
+    }
     if (!degraded_fail_msg.empty()) {
         sum.wrote_degraded = true;
         sum.error_msg = "calibration is degraded (evidence: --allow-degraded-cal accepts it knowingly; routed coverage: --allow-incomplete-routed-cal):\n" + degraded_fail_msg +
                         "  the calibration WAS written to '" + out_eff + "' (flagged degraded in its header; re-run with the matching --allow-* flag, or rename it, to use it knowingly)\n" +
                         (opts.ckpt_enable && !reuse_hess && std::filesystem::exists(ckpt_path) ? "  the Pass 1 checkpoint '" + ckpt_path + "' was kept\n" : std::string());
+        return sum;
+    }
+    if (!qflip_sidecar_ok) {
+        sum.error_msg = "failed writing Mode-A Q_flip sidecar '" + out_eff + ".qflip.tsv'; keeping '" + opts.out_path + ".probes' journal to preserve Q_flip evidence";
         return sum;
     }
     if (!opts.ckpt_keep && probe_journal_used) { std::error_code ecj; std::filesystem::remove(opts.out_path + ".probes", ecj); }
@@ -7449,10 +7592,257 @@ double amp_compute_length_inflation_ratio(uint32_t student_tokens, uint32_t ref_
     return (double) student_tokens / (double) ref_tokens;
 }
 
+double amp_smoothstep(double lo, double hi, double x) {
+    if (!std::isfinite(x)) return 0.0;
+    if (hi <= lo) return (x >= hi) ? 1.0 : 0.0;
+    const double t = std::clamp((x - lo) / (hi - lo), 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+// Thread-safe FP64 Lanczos approximation to ln Gamma(z) for z > 0 (accurate to < 1e-14, no global signgam).
+static double amp_lgamma_pos_ts(double z) {
+    static constexpr double kCoeffs[9] = {
+         0.99999999999980993,
+       676.5203681218851,
+     -1259.1392167224028,
+       771.32342877765313,
+      -176.61502916214059,
+        12.507343278686905,
+        -0.13857109526572012,
+         9.9843695780195716e-6,
+         1.5056327351493116e-7
+    };
+    constexpr double kHalfLog2Pi = 0.91893853320467274178; // 0.5 * ln(2 * pi)
+    if (z < 0.5) {
+        constexpr double kPi = 3.14159265358979323846;
+        return std::log(kPi / std::sin(kPi * z)) - amp_lgamma_pos_ts(1.0 - z);
+    }
+    const double zm1 = z - 1.0;
+    double x = kCoeffs[0];
+    for (int i = 1; i < 9; ++i) x += kCoeffs[i] / (zm1 + (double) i);
+    const double t = zm1 + 7.5;
+    return kHalfLog2Pi + (zm1 + 0.5) * std::log(t) - t + std::log(x);
+}
+
+double amp_student_t_pdf(double x, double nu) {
+    if (!std::isfinite(x)) return 0.0;
+    constexpr double kPi = 3.14159265358979323846;
+    if (!std::isfinite(nu) || nu >= 1e5) {
+        return std::exp(-0.5 * x * x) / std::sqrt(2.0 * kPi);
+    }
+    if (!(nu > 0.0)) return 0.0;
+    const double log_c = amp_lgamma_pos_ts(0.5 * (nu + 1.0)) - amp_lgamma_pos_ts(0.5 * nu) - 0.5 * std::log(nu * kPi);
+    return std::exp(log_c - 0.5 * (nu + 1.0) * std::log1p((x * x) / nu));
+}
+
+double amp_margin_gate_weight(double p1, double margin, const AmpMarginGate & gate) {
+    if (!std::isfinite(p1) || !std::isfinite(margin) || !(margin > 0.0)) return 0.0;
+    if (!std::isfinite(gate.sigma0) || !(gate.sigma0 > 1e-12)) return 0.0;
+    const double c = amp_smoothstep(gate.p_lo, gate.p_hi, p1);
+    if (!(c > 0.0)) return 0.0;
+    if (std::isfinite(gate.m_cut_mult) && gate.m_cut_mult > 0.0 && margin > gate.m_cut_mult * gate.sigma0) {
+        return 0.0;
+    }
+    const double x = margin / gate.sigma0;
+    const double f = amp_student_t_pdf(x, gate.nu);
+    const double w = c * (x / (gate.sigma0 * gate.sigma0)) * f;
+    return (std::isfinite(w) && w > 0.0) ? w : 0.0;
+}
+
+void amp_build_probe_flip_ref(const float * teacher_logits, int32_t n_vocab, const AmpMarginGate & gate, AmpProbeFlipRef & out) {
+    out = {};
+    if (!teacher_logits || n_vocab < 2 || !std::isfinite(gate.sigma0) || !(gate.sigma0 > 1e-12)) return;
+    const int32_t k_rivals = std::clamp<int32_t>(gate.top_k, 1, std::min<int32_t>(AMP_MARGIN_GATE_MAX_K, n_vocab - 1));
+    const int32_t k_total  = k_rivals + 1;
+
+    int32_t top_id[AMP_MARGIN_GATE_MAX_K + 1];
+    float   top_z[AMP_MARGIN_GATE_MAX_K + 1];
+    int32_t n_keep = 0;
+    for (int32_t v = 0; v < n_vocab; ++v) {
+        const float z = teacher_logits[v];
+        if (!std::isfinite(z)) return;
+        if (n_keep < k_total || z > top_z[n_keep - 1]) {
+            int32_t pos = n_keep;
+            if (n_keep < k_total) {
+                ++n_keep;
+            } else {
+                pos = n_keep - 1;
+            }
+            while (pos > 0 && (z > top_z[pos - 1] || (z == top_z[pos - 1] && v < top_id[pos - 1]))) {
+                top_z[pos]  = top_z[pos - 1];
+                top_id[pos] = top_id[pos - 1];
+                --pos;
+            }
+            top_z[pos]  = z;
+            top_id[pos] = v;
+        }
+    }
+    if (n_keep < 2) return;
+
+    double se = 0.0;
+    const double z0 = (double) top_z[0];
+    for (int32_t v = 0; v < n_vocab; ++v) {
+        se += std::exp((double) teacher_logits[v] - z0);
+    }
+    const double p1 = 1.0 / std::max(se, 1.0);
+    out.top1_id = top_id[0];
+    const double c = amp_smoothstep(gate.p_lo, gate.p_hi, p1);
+    if (!(c > 0.0)) return;
+
+    double raw_a[AMP_MARGIN_GATE_MAX_K]{};
+    double sum_a = 0.0;
+    const int32_t nr = n_keep - 1;
+    for (int32_t j = 0; j < nr; ++j) {
+        const double m = z0 - (double) top_z[j + 1];
+        out.rival_ids[j]    = top_id[j + 1];
+        out.base_margins[j] = m;
+        raw_a[j]            = amp_margin_gate_weight(p1, m, gate);
+        sum_a              += raw_a[j];
+    }
+    const double cap_lim = 2.0 * raw_a[0];
+    const double scale   = (sum_a > cap_lim && sum_a > 0.0) ? (cap_lim / sum_a) : 1.0;
+    out.n_rivals = nr;
+    out.gate_sum = sum_a * scale;
+    for (int32_t j = 0; j < nr; ++j) {
+        out.a_weights[j] = (float) (raw_a[j] * scale);
+    }
+}
+
+double amp_eval_probe_q_flip(const float * student_logits, int32_t n_vocab, const AmpProbeFlipRef & ref) {
+    if (!student_logits || n_vocab < 2 || ref.n_rivals <= 0 || !(ref.gate_sum > 0.0)) return 0.0;
+    if (ref.top1_id < 0 || ref.top1_id >= n_vocab) return 0.0;
+    const float z1 = student_logits[ref.top1_id];
+    if (!std::isfinite(z1)) return 0.0;
+    double q = 0.0;
+    for (int32_t j = 0; j < ref.n_rivals; ++j) {
+        const int32_t vid = ref.rival_ids[j];
+        if (vid < 0 || vid >= n_vocab) continue;
+        const float zv = student_logits[vid];
+        if (!std::isfinite(zv)) continue;
+        const double dm = ((double) z1 - (double) zv) - (double) ref.base_margins[j];
+        q += 0.5 * (double) ref.a_weights[j] * dm * dm;
+    }
+    return std::isfinite(q) ? q : 0.0;
+}
+
+bool amp_cal_read_probe_qflip_file(
+        const std::string & path,
+        std::unordered_map<std::string, double> & out_qflip,
+        std::string * err,
+        const std::array<uint8_t, 32> * expect_model_sha,
+        const AmpMarginGate * expect_gate) {
+    out_qflip.clear();
+    if (path.empty()) {
+        if (err) *err = "empty Q_flip probe file path";
+        return false;
+    }
+    std::ifstream ifs(path);
+    if (!ifs) {
+        if (err) *err = "cannot open Q_flip probe file '" + path + "'";
+        return false;
+    }
+    std::string line;
+    bool first = true;
+    bool is_journal = false;
+    int  qflip_col  = -1; // auto-detected from header or column count
+    while (std::getline(ifs, line)) {
+        while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+        if (line.empty()) continue;
+        if (first) {
+            first = false;
+            if (line.rfind("AMPPROBES2 ", 0) == 0) {
+                is_journal = true;
+                continue;
+            }
+        }
+        if (is_journal) {
+            const size_t lt = line.rfind('\t');
+            if (lt == std::string::npos) continue;
+            const std::string payload = line.substr(0, lt);
+            char crc[24];
+            std::snprintf(crc, sizeof(crc), "%016llx", (unsigned long long) ProbeJournal::fnv(payload));
+            if (line.substr(lt + 1) != crc) continue;
+            const auto cols = ProbeJournal::split(payload);
+            double qf = 0.0;
+            if (cols.size() == 10 && cols[0] == "R" && ProbeJournal::num(cols[9], qf) && qf >= 0.0) {
+                out_qflip[cols[1]] = qf;
+            }
+        } else {
+            if (line[0] == '#') {
+                // Validate optional provenance headers (# model_sha=<64-hex>, # gate=sigma0,nu,p_lo,p_hi,top_k,m_cut)
+                size_t pos = 1;
+                while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t')) ++pos;
+                const std::string body = line.substr(pos);
+                if (expect_model_sha && body.rfind("model_sha=", 0) == 0) {
+                    const std::string got_sha = body.substr(10);
+                    const std::string want_sha = Sha256::to_hex(*expect_model_sha);
+                    if (got_sha != want_sha) {
+                        if (err) *err = "Q_flip sidecar model_sha mismatch (got '" + got_sha + "', expected '" + want_sha + "')";
+                        return false;
+                    }
+                } else if (expect_gate && body.rfind("gate=", 0) == 0) {
+                    const std::string gstr = body.substr(5);
+                    std::vector<std::string> parts;
+                    size_t p = 0;
+                    while (p <= gstr.size()) {
+                        const size_t cm = gstr.find(',', p);
+                        parts.push_back(cm == std::string::npos ? gstr.substr(p) : gstr.substr(p, cm - p));
+                        if (cm == std::string::npos) break;
+                        p = cm + 1;
+                    }
+                    double g_sig = 0.0, g_nu = 0.0, g_plo = 0.0, g_phi = 0.0, g_tk = 0.0, g_mc = 0.0;
+                    if (parts.size() != 6 ||
+                        !ProbeJournal::num(parts[0], g_sig) || !ProbeJournal::num(parts[1], g_nu) ||
+                        !ProbeJournal::num(parts[2], g_plo) || !ProbeJournal::num(parts[3], g_phi) ||
+                        !ProbeJournal::num(parts[4], g_tk)  || !ProbeJournal::num(parts[5], g_mc)) {
+                        if (err) *err = "malformed # gate= header in Q_flip sidecar '" + path + "'";
+                        return false;
+                    }
+                    auto close = [](double a, double b) { return std::fabs(a - b) <= 1e-9 * std::max(1.0, std::max(std::fabs(a), std::fabs(b))); };
+                    if (!close(g_sig, expect_gate->sigma0) || !close(g_nu, expect_gate->nu) ||
+                        !close(g_plo, expect_gate->p_lo) || !close(g_phi, expect_gate->p_hi) ||
+                        std::llround(g_tk) != (long long) expect_gate->top_k ||
+                        !close(g_mc, expect_gate->m_cut_mult)) {
+                        if (err) *err = "Q_flip sidecar margin gate mismatch with .ampyaqa v6 gate (" + gstr + ")";
+                        return false;
+                    }
+                }
+                continue;
+            }
+            const auto cols = ProbeJournal::split(line);
+            if (cols.size() < 2) continue;
+            if (cols[0] == "tensor_name" || cols[0] == "unit_id" || cols[0] == "name") {
+                for (size_t ci = 1; ci < cols.size(); ++ci) {
+                    if (cols[ci] == "q_flip" || cols[ci] == "qflip") { qflip_col = (int) ci; break; }
+                }
+                if (qflip_col < 0) qflip_col = (cols.size() >= 3 && cols[1] == "layer") ? 2 : 1;
+                continue;
+            }
+            const int use_col = (qflip_col >= 0) ? qflip_col : ((cols.size() >= 3) ? 2 : 1);
+            if ((size_t) use_col >= cols.size()) {
+                if (err) *err = "too few columns on Q_flip line for '" + cols[0] + "'";
+                return false;
+            }
+            double qf = 0.0;
+            if (!ProbeJournal::num(cols[(size_t) use_col], qf) || qf < 0.0) {
+                if (err) *err = "invalid Q_flip value on line for '" + cols[0] + "'";
+                return false;
+            }
+            out_qflip[cols[0]] = qf;
+        }
+    }
+    if (out_qflip.empty()) {
+        if (err) *err = "no valid Q_flip probe records found in '" + path + "'";
+        return false;
+    }
+    return true;
+}
+
 AmpProbeDiagMetrics amp_compute_kld_diag(
         const std::vector<double> & klds,
         const std::vector<float> & base_p_top,
-        const std::vector<uint8_t> & same_top) {
+        const std::vector<uint8_t> & same_top,
+        const std::vector<double> * q_flips) {
     AmpProbeDiagMetrics out;
     const size_t n = std::min({ klds.size(), base_p_top.size(), same_top.size() });
     if (n == 0u) return out;
@@ -7474,6 +7864,19 @@ AmpProbeDiagMetrics amp_compute_kld_diag(
 
     out.n_positions   = (uint64_t) n;
     out.flip_p90_rate = (out.n_p90 > 0u) ? ((double) out.n_p90_flips / (double) out.n_p90) : 0.0;
+    if (q_flips && !q_flips->empty()) {
+        double q_sum = 0.0;
+        size_t q_cnt = 0;
+        const size_t qn = std::min(n, q_flips->size());
+        for (size_t i = 0; i < qn; ++i) {
+            const double qv = (*q_flips)[i];
+            if (std::isfinite(qv) && qv >= 0.0) {
+                q_sum += qv;
+                ++q_cnt;
+            }
+        }
+        if (q_cnt > 0u) out.q_flip = q_sum / (double) q_cnt;
+    }
     if (!finite_klds.empty()) {
         std::sort(finite_klds.begin(), finite_klds.end());
         out.mean_kld = sum / (double) finite_klds.size();

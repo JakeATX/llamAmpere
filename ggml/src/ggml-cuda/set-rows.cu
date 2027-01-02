@@ -607,7 +607,7 @@ static void set_rows_cuda_turbo3(
     const int64_t s12 = nb12/sizeof(idx_t);
 
     // InnerQ: check/finalize calibration before kernel launch
-    turbo_innerq_check_finalize(group_size, ne00);
+    turbo_innerq_check_finalize(group_size, ne00, stream);
 
     // Launch 1: full groups with WHT rotation
     if (n_full_groups > 0) {
@@ -965,7 +965,7 @@ static void set_rows_cuda_turbo2(
     const int64_t s12 = nb12/sizeof(idx_t);
 
     // InnerQ: check/finalize calibration before kernel launch
-    turbo_innerq_check_finalize(group_size, ne00);
+    turbo_innerq_check_finalize(group_size, ne00, stream);
 
     if (n_full_groups > 0) {
         const int64_t ne_total = n_full_groups * ne01 * ne02 * ne03;
@@ -1191,7 +1191,7 @@ static void set_rows_cuda_turbo4(
     const int64_t s12 = nb12/sizeof(idx_t);
 
     // InnerQ: check/finalize calibration before kernel launch
-    turbo_innerq_check_finalize(QK_TURBO4, ne00);
+    turbo_innerq_check_finalize(QK_TURBO4, ne00, stream);
 
     if (n_blocks > 0) {
         const int64_t ne_total = n_blocks * ne01 * ne02 * ne03;
@@ -1599,7 +1599,7 @@ static void set_rows_cuda_tq6(
 
     // InnerQ: check/finalize calibration before kernel launch
     const bool already_rotated = ggml_get_op_params_i32(dst, 1) == 1;
-    if (!already_rotated) { turbo_innerq_check_finalize(QK_TQ6, ne00); }
+    if (!already_rotated) { turbo_innerq_check_finalize(QK_TQ6, ne00, stream); }
 
     if (n_blocks > 0) {
         const int64_t ne_total = n_blocks * ne01 * ne02 * ne03;
@@ -1645,7 +1645,7 @@ static void set_rows_cuda_tq5(
     const int64_t s12 = nb12/sizeof(idx_t);
 
     // InnerQ: check/finalize calibration before kernel launch
-    turbo_innerq_check_finalize(QK_TQ5, ne00);
+    turbo_innerq_check_finalize(QK_TQ5, ne00, stream);
 
     if (n_blocks > 0) {
         const int64_t ne_total = n_blocks * ne01 * ne02 * ne03;

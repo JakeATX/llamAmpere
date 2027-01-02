@@ -29,7 +29,7 @@
     cudaError_t e_ = (x); \
     if (e_ != cudaSuccess) { \
         fprintf(stderr, "[ai4-v3-encode] CUDA error %s at %s:%d\n", cudaGetErrorString(e_), __FILE__, __LINE__); \
-        return -1; \
+        return (e_ == cudaErrorMemoryAllocation) ? -10 : -1; \
     } \
 } while (0)
 
@@ -897,7 +897,8 @@ bool ai4_v3_build_hess_plan_gpu_fp64(
     double * d_A = tcache.d_A;
     double * d_G_panel = tcache.d_G;
     if (cudaMemcpy(d_A, A.data(), need_A, cudaMemcpyHostToDevice) != cudaSuccess) {
-        return false;
+        (void) cudaGetLastError();
+        return ai4_v3_build_hess_plan_fp64(H_orig, K, rb, type, damp, pis, plan_out);
     }
     // Free host A early to save RAM!
     std::vector<double>().swap(A);
@@ -907,6 +908,7 @@ bool ai4_v3_build_hess_plan_gpu_fp64(
     std::vector<double> RHS(128u * (size_t) K);
     std::vector<double> G_panel((size_t) K * 128u);
     bool ok = true;
+    bool dev_err = false;
 
     for (int64_t bk = nch - 1; bk >= 0 && ok; --bk) {
         const int64_t k0 = bk * 128;
@@ -915,13 +917,15 @@ bool ai4_v3_build_hess_plan_gpu_fp64(
             const int64_t c0 = k0 + 128 - width;
             double * metric = plan_out.S_512.data() + c0 * width;
             if (cudaMemcpy2D(metric, width * sizeof(double), d_A + c0 * (K + 1), K * sizeof(double),
-                             width * sizeof(double), width, cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+                             width * sizeof(double), width, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                dev_err = true; ok = false; break;
+            }
         }
         // Copy 128 rows [k0..k0+127, 0..k0+127] from d_A
         if (cudaMemcpy2D(strip.data(), (size_t) (k0 + 128) * sizeof(double),
                          d_A + (size_t) k0 * (size_t) K, (size_t) K * sizeof(double),
                          (size_t) (k0 + 128) * sizeof(double), 128u, cudaMemcpyDeviceToHost) != cudaSuccess) {
-            ok = false; break;
+            dev_err = true; ok = false; break;
         }
         for (int r = 0; r < 128; ++r) {
             for (int c = 0; c < 128; ++c) {
@@ -967,7 +971,7 @@ bool ai4_v3_build_hess_plan_gpu_fp64(
             }
         }
         if (cudaMemcpy(d_G_panel, G_panel.data(), (size_t) k0 * 128u * sizeof(double), cudaMemcpyHostToDevice) != cudaSuccess) {
-            ok = false; break;
+            dev_err = true; ok = false; break;
         }
         // Exact FP64 Schur complement update on GPU: d_A[0:k0, 0:k0] -= G_panel[k0,128] @ d_A[k0:k0+128, 0:k0]
         const double alpha = -1.0, beta = 1.0;
@@ -979,10 +983,14 @@ bool ai4_v3_build_hess_plan_gpu_fp64(
                 d_G_panel, 128,
                 &beta,
                 d_A, (int) K) != CUBLAS_STATUS_SUCCESS) {
-            ok = false; break;
+            dev_err = true; ok = false; break;
         }
     }
 
+    if (dev_err) {
+        (void) cudaGetLastError();
+        return ai4_v3_build_hess_plan_fp64(H_orig, K, rb, type, damp, pis, plan_out);
+    }
     return ok;
 }
 
@@ -1117,7 +1125,8 @@ bool ai4_v3_build_row_hess_plan_gpu_fp64(
     double * d_A = tcache.d_A;
     double * d_G_panel = tcache.d_G;
     if (cudaMemcpy(d_A, A.data(), need_A, cudaMemcpyHostToDevice) != cudaSuccess) {
-        return false;
+        (void) cudaGetLastError();
+        return ai4_v3_build_row_hess_plan_fp64(H_O_orig, M, br, damp_out, plan_out);
     }
     std::vector<double>().swap(A);
 
@@ -1126,6 +1135,7 @@ bool ai4_v3_build_row_hess_plan_gpu_fp64(
     std::vector<double> RHS((size_t) br * (size_t) M);
     std::vector<double> G_panel((size_t) M * (size_t) br);
     bool ok = true;
+    bool dev_err = false;
 
     const int64_t nblk = (M + br - 1) / br;
     for (int64_t bk = nblk - 1; bk >= 0 && ok; --bk) {
@@ -1136,7 +1146,7 @@ bool ai4_v3_build_row_hess_plan_gpu_fp64(
         if (cudaMemcpy2D(strip.data(), (size_t) (r0 + nr) * sizeof(double),
                          d_A + (size_t) r0 * (size_t) M, (size_t) M * sizeof(double),
                          (size_t) (r0 + nr) * sizeof(double), (size_t) nr, cudaMemcpyDeviceToHost) != cudaSuccess) {
-            ok = false; break;
+            dev_err = true; ok = false; break;
         }
         for (int64_t r = 0; r < nr; ++r) {
             for (int64_t c = 0; c < nr; ++c) {
@@ -1163,7 +1173,7 @@ bool ai4_v3_build_row_hess_plan_gpu_fp64(
             }
         }
         if (cudaMemcpy(d_G_panel, G_panel.data(), (size_t) r0 * (size_t) nr * sizeof(double), cudaMemcpyHostToDevice) != cudaSuccess) {
-            ok = false; break;
+            dev_err = true; ok = false; break;
         }
         const double alpha = -1.0, beta = 1.0;
         if (cublasDgemm(
@@ -1174,7 +1184,7 @@ bool ai4_v3_build_row_hess_plan_gpu_fp64(
                 d_G_panel, (int) nr,
                 &beta,
                 d_A, (int) M) != CUBLAS_STATUS_SUCCESS) {
-            ok = false; break;
+            dev_err = true; ok = false; break;
         }
     }
     // Block 0 metric (see ai4_v3_row_hess_plan::S_O): the leading block after all later blocks were eliminated.
@@ -1184,7 +1194,7 @@ bool ai4_v3_build_row_hess_plan_gpu_fp64(
         std::vector<double> raw0((size_t) nr0 * (size_t) nr0), S0((size_t) nr0 * (size_t) nr0);
         if (cudaMemcpy2D(raw0.data(), (size_t) nr0 * sizeof(double), d_A, (size_t) M * sizeof(double),
                          (size_t) nr0 * sizeof(double), (size_t) nr0, cudaMemcpyDeviceToHost) != cudaSuccess) {
-            ok = false;
+            dev_err = true; ok = false;
         } else {
             for (int64_t r = 0; r < nr0; ++r) {
                 for (int64_t c = 0; c < nr0; ++c) {
@@ -1202,6 +1212,10 @@ bool ai4_v3_build_row_hess_plan_gpu_fp64(
         }
     }
 
+    if (dev_err) {
+        (void) cudaGetLastError();
+        return ai4_v3_build_row_hess_plan_fp64(H_O_orig, M, br, damp_out, plan_out);
+    }
     return ok;
 }
 
@@ -5834,10 +5848,11 @@ static int aitv_cuda_encode_twosided(
     std::vector<float> X_blk, Q;
     if (cudaMalloc(&d_X, (size_t) M * (size_t) K * sizeof(float)) != cudaSuccess ||
         cudaMalloc(&d_Uo, (size_t) M * (size_t) M * sizeof(float)) != cudaSuccess ||
-        cudaMalloc(&d_E, (size_t) br * (size_t) K * sizeof(float)) != cudaSuccess ||
-        cudaMemcpy(d_X, W_s.data(), (size_t) M * (size_t) K * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
-        cudaMemcpy(d_Uo, row_plan->U_O.data(), (size_t) M * (size_t) M * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+        cudaMalloc(&d_E, (size_t) br * (size_t) K * sizeof(float)) != cudaSuccess) {
         rc = 10;
+    } else if (cudaMemcpy(d_X, W_s.data(), (size_t) M * (size_t) K * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+               cudaMemcpy(d_Uo, row_plan->U_O.data(), (size_t) M * (size_t) M * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+        rc = 13;
     }
     for (int64_t r0 = 0; r0 < M && rc == 0; r0 += br) {
         const int64_t nr = std::min<int64_t>(br, M - r0);
@@ -5845,7 +5860,7 @@ static int aitv_cuda_encode_twosided(
         uint8_t * dst_blk = dst_host + (size_t) (r0 / AIT5V_SLAB_ROWS) * slab_b;
         X_blk.resize((size_t) nr * (size_t) K);
         if (cudaMemcpy(X_blk.data(), d_X + (size_t) r0 * (size_t) K, X_blk.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
-            rc = 10;
+            rc = 13;
             break;
         }
         ai4_v3_encode_opts sub_opts = opts;
@@ -5875,7 +5890,7 @@ static int aitv_cuda_encode_twosided(
         const float * ws_blk = W_s.data() + (size_t) r0 * (size_t) K;
         for (size_t i = 0; i < Q.size(); ++i) Q[i] = ws_blk[i] - Q[i];
         if (cudaMemcpy(d_E, Q.data(), Q.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
-            rc = 10;
+            rc = 13;
             break;
         }
         const dim3 grid((K + 255) / 256, std::min<int64_t>(M - r_next, 65535));
@@ -5901,8 +5916,14 @@ int ai4_v3_cuda_encode_tensor_twosided(
         const ai4_v3_encode_opts & opts,
         uint8_t * dst_host, size_t dst_nbytes,
         float * elapsed_ms) {
-    if (!row_plan || row_plan->U_O.empty() || row_plan->M != M || !ai4_v3_is_v3_type(type)) {
+    if (!row_plan || !ai4_v3_is_v3_type(type)) {
         return ai4_v3_cuda_encode_tensor_ex(type, W_host, M, K, col_plan, pis_host, opts, dst_host, dst_nbytes, elapsed_ms);
+    }
+    if (M <= 0 || row_plan->M != M || row_plan->U_O.size() < (size_t) M * (size_t) M) {
+        fprintf(stderr, "[ai4-v3-2s] ERROR: malformed non-null row_plan (plan->M=%lld expected=%lld U_O.size()=%zu need=%zu)\n",
+                (long long) row_plan->M, (long long) M, row_plan->U_O.size(),
+                (M > 0) ? (size_t) M * (size_t) M : (size_t) 0);
+        return 3;
     }
     if (type == GGML_TYPE_AIT5V_U2_512 || type == GGML_TYPE_AIT4V_U2_512) {
         return aitv_cuda_encode_twosided(type, W_host, M, K, col_plan, row_plan, pis_host, opts, dst_host, dst_nbytes, elapsed_ms);
@@ -5936,7 +5957,7 @@ int ai4_v3_cuda_encode_tensor_twosided(
     float total_ms = 0.0f;
     const float one = 1.0f, zero = 0.0f;
 
-#define TS_CU_GOTO(expr) do { cudaError_t _e = (expr); if (_e != cudaSuccess) { fprintf(stderr, "[ai4-v3-2s] CUDA error %s: %s\n", #expr, cudaGetErrorString(_e)); rc = 10; goto cleanup; } } while (0)
+#define TS_CU_GOTO(expr) do { cudaError_t _e = (expr); if (_e != cudaSuccess) { fprintf(stderr, "[ai4-v3-2s] CUDA error %s: %s\n", #expr, cudaGetErrorString(_e)); rc = (_e == cudaErrorMemoryAllocation) ? 10 : 13; goto cleanup; } } while (0)
 #define TS_CB_GOTO(expr) do { cublasStatus_t _s = (expr); if (_s != CUBLAS_STATUS_SUCCESS) { fprintf(stderr, "[ai4-v3-2s] cuBLAS error %s: %d\n", #expr, (int) _s); rc = 11; goto cleanup; } } while (0)
 
     V3UploadedPlan up;

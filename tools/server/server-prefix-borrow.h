@@ -64,6 +64,10 @@ int server_prefix_borrow_pick(const std::vector<server_prefix_borrow_ckpt> & ckp
 // prompt_len tokens (one prompt token is always left to read), or 0 when that does not beat `have` by min_gain
 size_t server_prefix_borrow_part_len(size_t donor_tokens, size_t lcp, size_t prompt_len, size_t have, size_t min_gain);
 
+// Sliding-window attention drops older cells as a slot advances: true when a slot holding [pos_min, pos_next - 1]
+// still retains every cell required to evaluate the next token at position pos_next.
+bool server_prefix_borrow_has_swa_cells(int32_t pos_min, int32_t pos_next, int32_t n_swa);
+
 // LLAMA_CACHE_BORROW_ROUTE: route a request away from the slot its LCP pick chose (slot_tokens held, lcp shared) when
 // using that slot would cut at least min_gain of its tokens
 bool server_prefix_borrow_route_away(size_t slot_tokens, size_t lcp, size_t min_gain);

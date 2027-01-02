@@ -179,6 +179,14 @@ static float row_w_rms(const float * x, const float * cw, int64_t n) {
     return (ws > 0.0) ? (float) std::sqrt(ss / ws) : 0.0f;
 }
 
+bool ai4_v3_format_supports_sink(enum ggml_type type) {
+    return type == GGML_TYPE_AIT5V_U2_512 || type == GGML_TYPE_AIT4V_U2_512;
+}
+
+const char * aitvl_encoder_revision(void) {
+    return "aitvl-enc-rev-3-v097";
+}
+
 bool aitvl_cpu_encode_tensor_ex(
         ggml_type type,
         const float * W, int64_t M, int64_t K,
@@ -186,6 +194,11 @@ bool aitvl_cpu_encode_tensor_ex(
         const float * pis,
         const ai4_v3_encode_opts & opts,
         uint8_t * dst, size_t dst_nbytes) {
+    if (opts.sink_cap > 0.0f && !ai4_v3_format_supports_sink(type)) {
+        fprintf(stderr, "[aitvl-cpu] ERROR: dead-column error sink requested (sink_cap=%g) on unsupported format %s\n",
+                (double) opts.sink_cap, ggml_type_name(type));
+        return false;
+    }
     const size_t sb = ggml_aitvl_slab_nbytes(type, K);
     if (!W || !dst || sb == 0 || M <= 0 || (M % AITVL_SLAB_ROWS) != 0) return false;
     if (dst_nbytes != (size_t) (M / AITVL_SLAB_ROWS) * sb) return false;
@@ -378,8 +391,19 @@ bool aitvl_cpu_encode_twosided(
         const float * pis,
         const ai4_v3_encode_opts & opts,
         uint8_t * dst, size_t dst_nbytes) {
-    if (!row_plan || row_plan->U_O.empty() || row_plan->M != M) {
+    if (opts.sink_cap > 0.0f && !ai4_v3_format_supports_sink(type)) {
+        fprintf(stderr, "[aitvl-cpu] ERROR: dead-column error sink requested (sink_cap=%g) on unsupported format %s\n",
+                (double) opts.sink_cap, ggml_type_name(type));
+        return false;
+    }
+    if (!row_plan) {
         return aitvl_cpu_encode_tensor_ex(type, W, M, K, col_plan, pis, opts, dst, dst_nbytes);
+    }
+    if (M <= 0 || row_plan->M != M || row_plan->U_O.size() < (size_t) M * (size_t) M) {
+        fprintf(stderr, "[aitvl-cpu] ERROR: malformed non-null row_plan (plan->M=%lld expected=%lld U_O.size()=%zu need=%zu)\n",
+                (long long) row_plan->M, (long long) M, row_plan->U_O.size(),
+                (M > 0) ? (size_t) M * (size_t) M : (size_t) 0);
+        return false;
     }
     const size_t sb = ggml_aitvl_slab_nbytes(type, K);
     if (!W || !dst || sb == 0 || M <= 0 || (M % AITVL_SLAB_ROWS) != 0) return false;

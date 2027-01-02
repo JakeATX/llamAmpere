@@ -176,6 +176,10 @@ json server_slot_stats::to_json() const {
         base["think_loop_period"] = think_loop_period;
     }
 
+    if (think_safety_net_closed) {
+        base["think_safety_net_closed"] = true;
+    }
+
     if (n_draft_tokens > 0) {
         base["draft_n"]          = n_draft_tokens;
         base["draft_n_accepted"] = n_draft_accepted;

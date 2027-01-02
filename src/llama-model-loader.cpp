@@ -12,6 +12,7 @@
 #include "llama-moe-nvme.h"
 #include "llama-moe-ram-tier.h"
 #include "llama-load-parallel.h"
+#include "llama-numa-tp.h"
 #include "llama.h"
 
 #include <algorithm>
@@ -187,6 +188,11 @@ void llama_model_loader_check_type_ids(const std::vector<std::pair<std::string, 
                 c = (char) std::toupper((unsigned char) c);
             }
             throw std::runtime_error("this file uses NVIDIA PRQ weights (" + prq + "), which this build cannot run yet");
+        }
+        if (type == GGML_TYPE_AIT1V) {
+            throw std::runtime_error(format(
+                "tensor '%s': legacy AIT1V (type 144) layout is incompatible with v0.9.6.5+ TRI-2B; re-encode this file as AIT1V_T2B (type 145)",
+                name.c_str()));
         }
         if (type == GGML_TYPE_TURBO2_0) {
             throw std::runtime_error(format(
@@ -1730,7 +1736,7 @@ llama_model_loader::llama_model_loader(
             case GGML_TYPE_AIT3V2:
             case GGML_TYPE_AIT35V2:
             case GGML_TYPE_AIT25V2:
-            case GGML_TYPE_AIT1V:
+            case GGML_TYPE_AIT1V_T2B:
             case GGML_TYPE_AIF25_U2:
             case GGML_TYPE_AIF25_U2_512:
             case GGML_TYPE_AIF175_U2:
@@ -3353,7 +3359,8 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
                 auto * reg = ggml_backend_dev_backend_reg(dev);
                 auto * is_numa_fn = (decltype(ggml_is_numa) *) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_is_numa");
                 if (is_numa_fn) {
-                    is_numa = is_numa_fn();
+                    // fork: with --numa tp the mapping is only the source of the shard copies, so prefetch it as usual
+                    is_numa = is_numa_fn() && llama_numa_tp() == nullptr;
                 }
             }
 

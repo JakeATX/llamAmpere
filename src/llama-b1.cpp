@@ -6,6 +6,8 @@
 #include "llama-impl.h"
 #include "llama-model.h"
 #include "llama-moe-arena.h"
+#include "llama-moe-nvme.h"
+#include "llama-moe-ram-tier.h"
 #include "../ggml/src/ggml-backend-moe-cache.h"
 
 #include <algorithm>
@@ -43,7 +45,8 @@ bool llama_b1::nano_prefill_eligible(const llama_model & model, const llama_cpar
         cparams.embeddings,
         cparams.training,
         cparams.n_seq_max,
-        nano_mu_enabled());
+        nano_mu_enabled(),
+        llama_moe_ram_tier_global() != nullptr || llama_moe_nvme_enabled());
 }
 
 bool llama_model_nano_b1_eligible(const struct llama_model * model, const struct llama_context_params * cparams) {
@@ -62,7 +65,8 @@ bool llama_model_nano_b1_eligible(const struct llama_model * model, const struct
         cparams->embeddings,
         /*training=*/false,
         cparams->n_seq_max,
-        llama_b1::nano_mu_enabled());
+        llama_b1::nano_mu_enabled(),
+        llama_moe_ram_tier_global() != nullptr || llama_moe_nvme_enabled());
 }
 
 bool llama_nano_b1_mu_enabled() {

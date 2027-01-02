@@ -88,6 +88,7 @@ set(LLAMA_CORE_SOURCES
     llama-moe-host-pin-plan.cpp
     llama-moe-ram-tier.cpp
     llama-moe-ram-tier-setup.cpp
+    llama-numa-tp.cpp
     llama-moe-nvme.cpp
     llama-moe-nvme-stripe.cpp
     llama-moe-nvme-setup.cpp

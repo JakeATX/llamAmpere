@@ -1,9 +1,13 @@
 name: CI (CUDA, windows)
 
-# llamAmpere release zip: builds llama-server for Windows x64 with CUDA 12.4 from one exact commit.
+# llamAmpere release zip: builds llama-server for Windows x64 with CUDA 13.1 (default, native sm_86/sm_90/sm_120a) from one exact commit.
 #
 # Release builds are dispatched from this one branch (ci/rc-cache) with the commit to build as an input:
 #   gh workflow run build-cuda-windows.yml --ref ci/rc-cache -f sha=<full sha> -f name=<zip base name>
+#
+# Multi-arch fan-out: by default cuda_arch="86;90-real;120a-real" is split across parallel single-arch
+# matrix jobs (each ~175-199 min << 340 min limit, with its own 4 GiB sccache). Set combine_archs=true
+# only when intentionally building a combined multi-arch binary in one job.
 #
 # Compile cache: sccache wraps cl.exe and nvcc (C, C++ and CUDA compiler launchers) and its local cache
 # directory is saved with actions/cache. GitHub scopes a cache to the branch the workflow runs from, not
@@ -20,24 +24,108 @@ on:
         description: "full commit sha to build"
         required: true
       name:
-        description: "zip base name, e.g. llamampere-v0.7.3-rc-windows-x86_64-cuda12-server"
+        description: "zip base name, e.g. llamampere-v0.9.7-rc-windows-x86_64-cuda13-server"
         required: true
+      cuda_version:
+        description: "CUDA toolkit version supported by windows-setup-cuda (default 13.1 for native sm_120a; 12.4 omits 120a-real)"
+        required: false
+        default: '13.1'
+      cuda_arch:
+        description: 'CMAKE_CUDA_ARCHITECTURES (default "86;90-real;120a-real"; split into parallel per-arch jobs)'
+        required: false
+        default: '86;90-real;120a-real'
+      combine_archs:
+        description: "Build all cuda_arch entries in a single job instead of parallel per-arch jobs"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
 
 env:
   BUILD_SHA: ${{ inputs.sha }}
-  ZIP_NAME: ${{ inputs.name }}
+  ZIP_BASE_NAME: ${{ inputs.name }}
+  CUDA_VERSION: ${{ inputs.cuda_version || '13.1' }}
   SCCACHE_DIR: C:\sccache
   SCCACHE_CACHE_SIZE: 4G
   SCCACHE_IDLE_TIMEOUT: "0"
-  SCCACHE_KEY: sccache-windows-2022-x64-cuda12.4-sm86-v1
 
 jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      targets: ${{ steps.plan.outputs.targets }}
+    steps:
+      - name: Plan architecture matrix
+        id: plan
+        env:
+          CUDA_ARCH_INPUT: ${{ inputs.cuda_arch || '86;90-real;120a-real' }}
+          CUDA_VERSION_INPUT: ${{ inputs.cuda_version || '13.1' }}
+          COMBINE_ARCHS: ${{ inputs.combine_archs }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re
+
+          raw = os.environ.get("CUDA_ARCH_INPUT", "86;90-real;120a-real")
+          cuda_ver = os.environ.get("CUDA_VERSION_INPUT", "13.1")
+          combine = os.environ.get("COMBINE_ARCHS", "false").lower() == "true"
+
+          parts = [int(x) for x in re.findall(r"\d+", cuda_ver)]
+          tk = tuple((parts + [0, 0])[:2])
+          archs = [a.strip() for a in raw.split(";") if a.strip()]
+
+          filtered = []
+          for a in archs:
+              if re.match(r"^121(a|f)?(-real|-virtual)?$", a) and tk < (12, 9):
+                  continue
+              if re.match(r"^12[0-9](a|f)?(-real|-virtual)?$", a) and tk < (12, 8):
+                  continue
+              if re.match(r"^(89|90)(a|f)?(-real|-virtual)?$", a) and tk < (11, 8):
+                  continue
+              filtered.append(a)
+
+          if not filtered:
+              raise SystemExit(f"No architectures in '{raw}' are supported by CUDA {cuda_ver}")
+
+          def slug_for(a):
+              base = re.sub(r"(-real|-virtual)$", "", a)
+              return "sm" + re.sub(r"[^a-zA-Z0-9]", "", base)
+
+          if combine or len(filtered) == 1:
+              a = ";".join(filtered)
+              s = slug_for(filtered[0]) if len(filtered) == 1 else "multi"
+              suffix = "" if (len(filtered) == 1 and filtered[0] in ("86", "86-real")) or combine else f"-{s}"
+              entries = [{"arch": a, "slug": s, "suffix": suffix}]
+          else:
+              entries = []
+              seen = set()
+              for a in filtered:
+                  s = slug_for(a)
+                  if s in seen:
+                      continue
+                  seen.add(s)
+                  suffix = "" if a in ("86", "86-real") else f"-{s}"
+                  entries.append({"arch": a, "slug": s, "suffix": suffix})
+
+          out = json.dumps(entries, separators=(",", ":"))
+          print("targets=" + out)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"targets={out}\n")
+          PY
+
   windows-cuda-server:
+    needs: prepare
     runs-on: windows-2022
     timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.prepare.outputs.targets) }}
+    env:
+      CUDA_ARCH: ${{ matrix.target.arch }}
+      ZIP_NAME: ${{ inputs.name }}${{ matrix.target.suffix }}
+      SCCACHE_KEY: sccache-windows-2022-x64-cuda${{ inputs.cuda_version || '13.1' }}-${{ matrix.target.slug }}-v2
 
     steps:
       - name: Clone
@@ -55,7 +143,7 @@ jobs:
       - name: Install Cuda Toolkit
         uses: ./.github/actions/windows-setup-cuda
         with:
-          cuda_version: '12.4'
+          cuda_version: ${{ env.CUDA_VERSION }}
           cuda_arch: x64
 
       - name: Install Ninja
@@ -80,7 +168,7 @@ jobs:
           call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON ^
             -DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_OPENMP=ON ^
-            -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86 -DGGML_CUDA_FA=ON -DGGML_CUDA_GRAPHS=ON ^
+            -DGGML_CUDA=ON "-DCMAKE_CUDA_ARCHITECTURES=%CUDA_ARCH%" -DGGML_CUDA_FA=ON -DGGML_CUDA_GRAPHS=ON ^
             -DGGML_CUDA_NCCL=OFF -DGGML_CUDA_CCCL_VERSION=v3.4.3 ^
             -DLLAMA_BUILD_BORINGSSL=ON -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF ^
             -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache ^
@@ -111,9 +199,10 @@ jobs:
           $d = "pack\$n"
           New-Item -ItemType Directory -Force $d, "$d\licenses" | Out-Null
           Copy-Item build\bin\*.exe, build\bin\*.dll $d
-          foreach ($p in "cudart64_*.dll", "cublas64_*.dll", "cublasLt64_*.dll", "cusolver64_*.dll") {
-            $f = Get-ChildItem -Path "$env:CUDA_PATH\bin" -Filter $p
-            if (-not $f) { throw "missing $p" }
+          $cudaBins = @("$env:CUDA_PATH\bin\x64", "$env:CUDA_PATH\bin") | Where-Object { Test-Path $_ }
+          foreach ($p in "cudart64_*.dll", "cublas64_*.dll", "cublasLt64_*.dll", "cusolver64_*.dll", "cusparse64_*.dll", "nvJitLink_*.dll") {
+            $f = $cudaBins | ForEach-Object { Get-ChildItem -Path $_ -Filter $p -ErrorAction SilentlyContinue } | Select-Object -First 1
+            if (-not $f) { throw "missing $p in $($cudaBins -join ', ')" }
             Copy-Item $f.FullName $d
           }
           $crt = Get-ChildItem "$env:VCREDIST\x64" -Directory | Where-Object { $_.Name -match '^Microsoft\.VC\d+\.(CRT|OpenMP)$' }
@@ -125,7 +214,7 @@ jobs:
           $ssl = Get-ChildItem build -Recurse -Filter LICENSE -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match 'boringssl' } | Select-Object -First 1
           if ($ssl) { Copy-Item $ssl.FullName "$d\licenses\LICENSE-boringssl" }
           @(
-            "cudart64_12.dll, cublas64_12.dll, cublasLt64_12.dll and cusolver64_*.dll are NVIDIA CUDA 12.4 redistributables under the",
+            "cudart64_*.dll, cublas64_*.dll, cublasLt64_*.dll, cusolver64_*.dll, cusparse64_*.dll and nvJitLink_*.dll are NVIDIA CUDA ${{ env.CUDA_VERSION }} redistributables under the",
             "NVIDIA CUDA Toolkit End User License Agreement (https://docs.nvidia.com/cuda/eula/), Attachment A.",
             "msvcp140*.dll, vcruntime140*.dll, concrt140.dll and vcomp140.dll are Microsoft Visual C++ redistributables",
             "under the Microsoft Visual Studio license terms for redistributable code."
@@ -148,14 +237,16 @@ jobs:
           Write-Host "commit $short found in: $hit"
           "strings: $hit" | Add-Content "pack\version.txt"
           if (-not $hit -and $out -notmatch $short) { throw "commit $short not found in the build" }
-          foreach ($dll in "cudart64_12.dll", "cublas64_12.dll", "cublasLt64_12.dll", "ggml-cuda.dll", "llama.dll") {
+          foreach ($dll in "ggml-cuda.dll", "llama.dll") {
             if (-not (Test-Path "pack\$n\$dll")) { throw "missing $dll in the zip" }
           }
-          $cusolver = Get-ChildItem -Path "pack\$n" -Filter "cusolver64_*.dll"
-          if (-not $cusolver -or $cusolver.Count -lt 1) {
-            throw "missing cusolver64_*.dll in the zip (required for GPU Cholesky cusolverDnDpotrf)"
+          foreach ($pat in "cudart64_*.dll", "cublas64_*.dll", "cublasLt64_*.dll", "cusolver64_*.dll", "cusparse64_*.dll", "nvJitLink_*.dll") {
+            $found = Get-ChildItem -Path "pack\$n" -Filter $pat
+            if (-not $found -or $found.Count -lt 1) {
+              throw "missing $pat in the zip"
+            }
+            Write-Host "CUDA DLL verified: $($found.Name -join ', ')"
           }
-          Write-Host "cusolver DLL verified: $($cusolver.Name -join ', ')"
           # no NVIDIA driver on the runner, so --version may fail to load nvcuda.dll; the strings check above decides
           exit 0
 

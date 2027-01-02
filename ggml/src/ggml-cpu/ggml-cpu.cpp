@@ -1,6 +1,7 @@
 #include "ggml-backend.h"
 #include "ggml-backend-impl.h"
 #include "ggml-cpu.h"
+#include "numa-tp.h"
 #include "ggml-tree1seq.h"
 #include "ggml-aitvl.h"
 #include "ggml-aif25v3.h"
@@ -994,6 +995,10 @@ static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const ch
     }
     if (strcmp(name, "ggml_backend_cpu_is_numa") == 0) {
         return (void *)ggml_is_numa;
+    }
+    if (strcmp(name, "ggml_backend_cpu_numa_tp_api") == 0) {
+        ggml_numa_tp_api_t fct = ggml_numa_tp_get_api;
+        return (void *)fct;
     }
     if (strcmp(name, "ggml_backend_cpu_set_use_ref") == 0) {
         return (void *)ggml_backend_cpu_set_use_ref;

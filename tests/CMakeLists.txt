@@ -350,6 +350,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-spec-xtree.cpp)    # XTREE: exact tree speculation law test (pure, no model)
     llama_build_and_test(test-coupled-gumbel.cpp)    # noise-coupled drafting: identity with plain decoding (pure, no model)
     llama_build_and_test(test-spec-xtree-planner.cpp)    # LLAMA_SPEC_WIDE64 planner: step cost, buckets, joint plan (pure, no model)
+    llama_build_and_test(test-dflash-mu.cpp)     # DFlash-2 1-wave fill policy + multi-user fairness + 200K truncation exactness
     llama_build_and_test(test-moe-og-exact-policy.cpp LINK llama)
     target_include_directories(test-moe-og-exact-policy PRIVATE ${PROJECT_SOURCE_DIR}/src)
     llama_build_and_test(test-moe-og-cpu-avx512.cpp LINK llama)
@@ -458,6 +459,9 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-prefix-borrow.cpp)
     target_include_directories(test-prefix-borrow PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-prefix-borrow PRIVATE server-context)
+    llama_build_and_test(test-v097-server-wddm.cpp)
+    target_include_directories(test-v097-server-wddm PRIVATE ${PROJECT_SOURCE_DIR}/tools/server ${PROJECT_SOURCE_DIR}/src)
+    target_link_libraries(test-v097-server-wddm PRIVATE server-context)
     llama_build_and_test(test-prefix-radix.cpp)
     target_include_directories(test-prefix-radix PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-prefix-radix PRIVATE server-context)
@@ -1038,6 +1042,19 @@ if (GGML_CUDA)
         add_executable(test-draft-head-pca ${PROJECT_SOURCE_DIR}/tools/draft-basis/test-draft-head-pca.cu)
         set_target_properties(test-draft-head-pca PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED YES CUDA_ARCHITECTURES 86)
     endif()
+    # Zero-calibration 1-bit bmma draft vocabulary screen head + exact top-8K merge
+    add_executable(test-dflash2-bmma-screen test-dflash2-bmma-screen.cu ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda/dflash2-bmma-screen.cu)
+    target_compile_definitions(test-dflash2-bmma-screen PRIVATE DFLASH2_BMMA_SCREEN_STANDALONE)
+    target_include_directories(test-dflash2-bmma-screen PRIVATE ${PROJECT_SOURCE_DIR}/ggml/include ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
+    set_target_properties(test-dflash2-bmma-screen PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED YES CUDA_ARCHITECTURES 86)
+    llama_test(test-dflash2-bmma-screen LABEL cuda)
+    set_tests_properties(test-dflash2-bmma-screen PROPERTIES SKIP_RETURN_CODE 77)
+    add_executable(test-q4k-xor8-tc test-q4k-xor8-tc.cu ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda/q4k-xor8-tc.cu)
+    target_compile_definitions(test-q4k-xor8-tc PRIVATE Q4K_XOR8_STANDALONE)
+    target_include_directories(test-q4k-xor8-tc PRIVATE ${PROJECT_SOURCE_DIR}/ggml/include ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
+    set_target_properties(test-q4k-xor8-tc PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED YES CUDA_ARCHITECTURES 86)
+    llama_test(test-q4k-xor8-tc LABEL cuda)
+    set_tests_properties(test-q4k-xor8-tc PROPERTIES SKIP_RETURN_CODE 77)
     llama_build_and_test(test-moe-sparse-down-cache.cpp LABEL cuda LINK ggml)
     target_include_directories(test-moe-sparse-down-cache PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
     set_tests_properties(test-moe-sparse-down-cache PROPERTIES SKIP_RETURN_CODE 77)
@@ -1217,6 +1234,10 @@ if (NOT GGML_BACKEND_DL AND GGML_CPU)
     llama_test(test-exl3-cpu)
     target_include_directories(test-exl3-cpu PRIVATE ../ggml/src ../ggml/src/ggml-cpu)
     set_tests_properties(test-exl3-cpu PROPERTIES SKIP_RETURN_CODE 77)
+
+    llama_build_and_test(test-numa-tp.cpp LINK ggml ggml-cpu) # --numa tp: node-local weight shards against the unsharded ops
+    target_include_directories(test-numa-tp PRIVATE ../ggml/src ../ggml/src/ggml-cpu)
+    set_tests_properties(test-numa-tp PROPERTIES ENVIRONMENT "OMP_WAIT_POLICY=passive") # threads that spin on shared CPUs make it 10x slower
 endif()
 
 # Native safetensors + EXL3/EXL3-KFC unit tests (ported from spiritbuun/buun-llama-cpp, MIT License)
@@ -1353,6 +1374,8 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS) # calls libllama/ggml internals that a W
     llama_build_and_test(test-moe-tiers-load.cpp LINK llama) # a made-up model with its experts split into tiers loads and gives the answers of the unsplit one
     target_include_directories(test-moe-tiers-load PRIVATE ${PROJECT_SOURCE_DIR}/src)
     llama_build_and_test(test-fit-placement.cpp) # where a start puts the experts and the draft layer, on a test card (no GPU, no model)
+    llama_build_and_test(test-qwen4-moe-buckets.cpp LINK llama) # Qwen4 per-expert mixed-precision N-bucket (<=8) load/eval + legacy compat
+    target_include_directories(test-qwen4-moe-buckets PRIVATE ${PROJECT_SOURCE_DIR}/src)
 endif()
 llama_build_and_test(test-nv-p0.cpp)
 llama_build_and_test(test-moe-bank.cpp)
@@ -1698,6 +1721,17 @@ if (GGML_CUDA AND NOT GGML_BACKEND_DL) # test-magic2-v2 links ggml-cuda directly
     llama_test(test-allreduce-fuse LABEL "cuda")
     set_tests_properties(test-allreduce-fuse PROPERTIES SKIP_RETURN_CODE 77)
 
+    add_executable(test-ait1v-verify test-ait1v-verify.cu)
+    target_link_libraries(test-ait1v-verify PRIVATE ggml ggml-base ggml-cuda CUDA::cudart)
+    target_include_directories(test-ait1v-verify PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda ${PROJECT_SOURCE_DIR}/ggml/src)
+    if (DEFINED CMAKE_CUDA_ARCHITECTURES AND NOT CMAKE_CUDA_ARCHITECTURES STREQUAL "")
+        set_target_properties(test-ait1v-verify PROPERTIES CUDA_STANDARD 17)
+    else()
+        set_target_properties(test-ait1v-verify PROPERTIES CUDA_STANDARD 17 CUDA_ARCHITECTURES 86)
+    endif()
+    llama_test(test-ait1v-verify LABEL "cuda")
+    set_tests_properties(test-ait1v-verify PROPERTIES SKIP_RETURN_CODE 77)
+
     if (GGML_CUDA_GRAPHS)
         add_executable(test-whole-graph test-whole-graph.cpp)
         target_link_libraries(test-whole-graph PRIVATE ggml ggml-base ggml-cuda)
@@ -1940,6 +1974,12 @@ if (GGML_CUDA)
     target_link_libraries(test-ai-act-opt-gpu PRIVATE ggml)
     target_include_directories(test-ai-act-opt-gpu PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda ${PROJECT_SOURCE_DIR}/ggml/src)
     target_compile_features(test-ai-act-opt-gpu PRIVATE cxx_std_17)
+
+    # GPU parity, quality (KLD/flip_p90), and latency harness for residual-corrected high-precision activations
+    add_executable(test-highprec-act-gpu test-highprec-act-gpu.cpp)
+    target_link_libraries(test-highprec-act-gpu PRIVATE ggml)
+    target_include_directories(test-highprec-act-gpu PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda ${PROJECT_SOURCE_DIR}/ggml/src)
+    target_compile_features(test-highprec-act-gpu PRIVATE cxx_std_17)
 endif()
 
 # [ROUTER_EPILOGUE_FUSE] Pure-CPU structural matcher + float32 parity harness (zero CUDA calls)
@@ -2056,3 +2096,26 @@ llama_build_and_test(test-fitq.cpp)
 # needs published manifests, run it through fitq-names.py
 llama_build(test-fitq-names.cpp)
 target_include_directories(test-fitq PRIVATE ../src ../ggml/src)
+
+# Pure-CPU unit tests for v0.9.7 quick-wins bundle (hc_mean tap, think safety net, causal MU depth cap)
+if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
+    add_executable(test-v097-quickwins-cpu test-v097-quickwins-cpu.cpp)
+    target_link_libraries(test-v097-quickwins-cpu PRIVATE llama-common llama ggml)
+    target_include_directories(test-v097-quickwins-cpu PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+        ${PROJECT_SOURCE_DIR}/include
+        ${PROJECT_SOURCE_DIR}/common
+        ${PROJECT_SOURCE_DIR}/tools/server
+        ${PROJECT_SOURCE_DIR}/ggml/include)
+    target_compile_features(test-v097-quickwins-cpu PRIVATE cxx_std_17)
+    llama_test(test-v097-quickwins-cpu)
+    set_tests_properties(test-v097-quickwins-cpu PROPERTIES LABELS "main;cpu")
+endif()
+
+if (GGML_CUDA)
+    add_executable(test-v097-quickwins-cuda test-v097-quickwins-cuda.cu)
+    target_include_directories(test-v097-quickwins-cuda PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
+    set_target_properties(test-v097-quickwins-cuda PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED YES CUDA_ARCHITECTURES 86)
+    llama_test(test-v097-quickwins-cuda LABEL cuda)
+    set_tests_properties(test-v097-quickwins-cuda PROPERTIES SKIP_RETURN_CODE 77)
+endif()

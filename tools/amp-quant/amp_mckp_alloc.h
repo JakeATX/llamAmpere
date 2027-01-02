@@ -54,6 +54,22 @@ enum AmpLatentFormat : uint8_t {
     AMP_LATENT_FMT_OFF    = 4, // Disable shared MoE bottleneck protection (legacy A/B control)
 };
 
+// Tri-state control for individual always-active bottleneck pin classes.
+enum AmpPinToggle : uint8_t {
+    AMP_PIN_AUTO = 0, // Follow VRAM / bpw tier policy when pin_bottlenecks is enabled
+    AMP_PIN_ON   = 1, // Force pin active regardless of tier (still respects shape/no-upsample guards)
+    AMP_PIN_OFF  = 2, // Explicitly opt out of this pin class
+};
+
+// Resolved VRAM / bpw protection tier for always-active non-expert bottlenecks.
+enum AmpBottleneckTier : uint8_t {
+    AMP_BOTTLENECK_TIER_NONE   = 0, // < 10 GB / < 2.5 bpw: no automatic bottleneck pins
+    AMP_BOTTLENECK_TIER_10G    = 1, // 10 GB / [2.5, 3.5) bpw: shexp -> BF16, attn/GDN -> AI65NL (KV-only on large-attn dense)
+    AMP_BOTTLENECK_TIER_12G    = 2, // 12 GB / [3.5, 4.2) bpw: + hc_* -> BF16, lm_head -> AI8H, attn/GDN -> AI65NL
+    AMP_BOTTLENECK_TIER_16_24G = 3, // 16-24 GB / [4.2, 5.5) bpw: + attn/GDN -> AI8H
+    AMP_BOTTLENECK_TIER_32G    = 4, // 32 GB+ / >= 5.5 bpw: + attn/GDN -> BF16
+};
+
 struct AmpAllocOptions {
     double      target_bpw         = 4.0;  // Used when target_total_bytes == 0
     uint64_t    target_total_bytes = 0;    // Explicit GGUF file budget, including host tables and header reserve
@@ -106,6 +122,21 @@ struct AmpAllocOptions {
     // Optional external per-weight sensitivity map (exact tensor name or projection group name -> s_i >= 0),
     // e.g. from Stage-1 trace-only Fisher or forward perturbation probes (--sens-file). Reaches the actual MCKP optimizer!
     std::unordered_map<std::string, double> sens_override;
+    // Always-active non-expert bottleneck protection pins (opt-in via --pin-bottlenecks, opt-out per class).
+    bool         pin_bottlenecks = false;        // Enable tiered pins for shared_expert, hc_*, lm_head, and attn/GDN
+    AmpPinToggle pin_shexp_bf16  = AMP_PIN_AUTO; // shared_expert projections -> source BF16 on >= 10 GB / >= 2.5 bpw
+    AmpPinToggle pin_hc_bf16     = AMP_PIN_AUTO; // hyper_connection (hc_*) projections -> source BF16 on >= 12 GB / >= 3.5 bpw
+    AmpPinToggle pin_head_ai8h   = AMP_PIN_AUTO; // lm_head (output.weight) -> AI8H on >= 12 GB / >= 3.5 bpw
+    AmpPinToggle pin_attn_tier   = AMP_PIN_AUTO; // attn & GDN: AI65NL (10-12 GB) -> AI8H (16-24 GB) -> BF16 (>= 5.5 bpw / 32 GB+)
+    // Explicit per-tensor target overrides (--tensor-type <name>=<type>); highest precedence over auto pins & floors.
+    std::unordered_map<std::string, ggml_type> tensor_type_overrides;
+    // Flip-aware linear objective weight lambda_90 (dKL + lambda_90 * dFlip_p90) using AMPYAQ v6 raw_flip_trace.
+    // Default 0.0 keeps MCKP allocation bit-identical to KL-only mode.
+    // Fail-closed guard: when flip_require_mode_a_rho is true (default), any layer missing from flip_layer_rho
+    // or with Spearman rho < 0.6 automatically gets lambda_90 = 0.0.
+    double                              flip_lambda_90          = 0.0;
+    bool                                flip_require_mode_a_rho = true;
+    std::unordered_map<int32_t, double> flip_layer_rho; // Per-layer Mode-A Q_flip vs Mode-B Spearman rho (< 0.6 zeros lambda_90)
 };
 
 // [B2] Static 2-bucket fixed-stride hot/cold expert split plan for one MoE layer.
@@ -154,6 +185,9 @@ struct AmpAllocResult {
     std::unordered_map<std::string, uint32_t>   format_counts;
     std::unordered_map<std::string, double>     min_bpw_floors;
     std::unordered_set<std::string>             fixed_tensors;
+    std::unordered_set<std::string>             bottleneck_pinned_tensors; // Auto-pinned by pin_bottlenecks (overridable by --plan-file)
+    std::vector<std::string>                    bottleneck_demotions;      // AUTO-pin backoff steps taken to fit tight explicit budgets
+    AmpBottleneckTier                           bottleneck_tier = AMP_BOTTLENECK_TIER_NONE;
     std::vector<AmpAllocItem>                   items;
     uint64_t                                    alloc_budget_bytes = 0; // bytes the allocatable items may use
     std::unordered_set<int32_t>                 bucket_layers; // MoE layers whose routed experts can be split into hot/cold banks
@@ -165,6 +199,9 @@ size_t amp_exact_tensor_nbytes(ggml_type type, int64_t K, int64_t M, int64_t E);
 
 // Effective bits per weight for format ranking.
 double amp_format_eff_bpw(ggml_type type);
+
+// Resolve the tiered always-active bottleneck protection tier from GPU VRAM target (when > 0) or estimated bpw.
+AmpBottleneckTier amp_resolve_bottleneck_tier(uint64_t vram_target_mib, double est_bpw);
 
 // Centralized format policy table (single source of truth across all encoder gates and post-redirect checks).
 enum AmpFmtPolicy : uint8_t {

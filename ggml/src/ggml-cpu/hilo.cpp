@@ -97,7 +97,7 @@ struct hilo_tier {
     hilo_kind           kind     = HILO_NONE;
     ggml_vec_dot_t      vec_dot  = nullptr;
     ggml_to_float_t     to_float = nullptr;
-    const char *        conv     = nullptr; // converted activations (DOT with vdt != F32)
+    char *              conv     = nullptr; // converted activations (DOT with vdt != F32)
     size_t              vrow     = 0;       // bytes of one converted activation row
     int64_t             rows     = 0;
     int64_t             perm_off = 0;       // packed row of the tier's first row

@@ -162,6 +162,11 @@ struct llama_adapter_selfdraft {
     std::string mode;               // "onepass", "twopass" or empty
 };
 
+// Normalize and validate adapter.lora.alpha metadata.
+// Returns 0.0f (rank fallback: effective scale = user_scale) when missing or 0.0f (setting *out_zero_fallback = true).
+// Throws std::runtime_error on negative or non-finite values.
+float llama_adapter_resolve_lora_alpha(float raw_alpha, bool has_key, bool * out_zero_fallback = nullptr);
+
 struct llama_adapter_lora {
     llama_model * model = nullptr;
 

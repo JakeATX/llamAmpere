@@ -27,6 +27,8 @@
 // Output: with exact verification the output law is unchanged; under mb-MTP the drafted depth decides which positions
 // mode bias may keep, so the text differs as with any depth change (a shallower draft is closer to exact sampling).
 
+#include "ggml-defaults.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -282,5 +284,33 @@ struct cost_depth {
         return out;
     }
 };
+
+// Opt-in 4+ user causal-drafter depth cap guard (LLAMA_SPEC_CAUSAL_MU_DEPTH_CAP=1, default OFF,
+// disabled under LLAMA_DEFAULTS=legacy). Caps draft depth to cap_4u (default 3) at >= 4 active users
+// on causal drafters to limit verify-batch memory traffic and KV pressure under concurrency.
+inline bool causal_mu_depth_cap_enabled_from(const char * env_val, bool legacy) {
+    if (legacy) {
+        return false;
+    }
+    return env_val != nullptr && env_val[0] != '\0' && std::atoi(env_val) != 0;
+}
+
+inline bool causal_mu_depth_cap_enabled() {
+    static const bool v = causal_mu_depth_cap_enabled_from(
+        std::getenv("LLAMA_SPEC_CAUSAL_MU_DEPTH_CAP"), ggml_defaults_legacy());
+    return v;
+}
+
+inline int causal_mu_depth_cap(
+        int  draft_depth,
+        int  active_users,
+        bool is_causal_drafter,
+        bool enabled = causal_mu_depth_cap_enabled(),
+        int  cap_4u  = 3) {
+    if (!enabled || !is_causal_drafter || draft_depth <= 0 || active_users < 4 || cap_4u <= 0) {
+        return draft_depth;
+    }
+    return std::min(draft_depth, cap_4u);
+}
 
 } // namespace rtb

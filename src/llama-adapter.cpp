@@ -696,6 +696,29 @@ static bool llama_adapter_selfdraft_stack_enabled() {
     return e == nullptr || e[0] == '\0' || atoi(e) != 0;
 }
 
+float llama_adapter_resolve_lora_alpha(float raw_alpha, bool has_key, bool * out_zero_fallback) {
+    if (out_zero_fallback != nullptr) {
+        *out_zero_fallback = false;
+    }
+    if (!has_key) {
+        if (out_zero_fallback != nullptr) {
+            *out_zero_fallback = true;
+        }
+        return 0.0f;
+    }
+    if (!std::isfinite(raw_alpha) || raw_alpha < 0.0f) {
+        throw std::runtime_error(format("invalid adapter.lora.alpha=%g (must be finite and >= 0)", (double) raw_alpha));
+    }
+    if (raw_alpha == 0.0f) {
+        // matches both +0.0 and -0.0: treat alpha == 0 as alpha == rank (effective scale = user_scale)
+        if (out_zero_fallback != nullptr) {
+            *out_zero_fallback = true;
+        }
+        return 0.0f;
+    }
+    return raw_alpha;
+}
+
 static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama_adapter_lora & adapter, const char * path_lora) {
     // q/k rows are in another order than in the GGUF file, which adapters are made for: the deltas would land on wrong rows
     if (model.hparams.rope_half_layout) {
@@ -750,10 +773,6 @@ static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama
             int id = gguf_find_key(gguf_ctx, key.c_str());
             return id < 0 ? "" : std::string(gguf_get_val_str(gguf_ctx, id));
         };
-        auto get_kv_f32 = [&](const std::string & key) -> float {
-            int id = gguf_find_key(gguf_ctx, key.c_str());
-            return id < 0 ? 0.0f : gguf_get_val_f32(gguf_ctx, id);
-        };
         LLM_KV llm_kv = LLM_KV(LLM_ARCH_UNKNOWN);
 
         auto general_type = get_kv_str(llm_kv(LLM_KV_GENERAL_TYPE));
@@ -772,7 +791,18 @@ static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama
             throw std::runtime_error("expect adapter.type to be 'lora', but got: " + adapter_type);
         }
 
-        adapter.alpha = get_kv_f32(llm_kv(LLM_KV_ADAPTER_LORA_ALPHA));
+        const std::string alpha_key = llm_kv(LLM_KV_ADAPTER_LORA_ALPHA);
+        const int alpha_id = gguf_find_key(gguf_ctx, alpha_key.c_str());
+        const bool has_alpha = alpha_id >= 0;
+        const float raw_alpha = has_alpha ? gguf_get_val_f32(gguf_ctx, alpha_id) : 0.0f;
+        bool zero_fallback = false;
+        adapter.alpha = llama_adapter_resolve_lora_alpha(raw_alpha, has_alpha, &zero_fallback);
+        if (zero_fallback) {
+            LLAMA_LOG_WARN("%s: LoRA adapter '%s' %s; falling back to alpha == rank (effective scale = user_scale)\n",
+                    __func__,
+                    path_lora ? path_lora : "<file>",
+                    has_alpha ? "has adapter.lora.alpha == 0.0" : "is missing adapter.lora.alpha metadata");
+        }
 
         adapter.selfdraft = llama_adapter_selfdraft_parse(gguf_ctx);
 

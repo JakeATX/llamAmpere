@@ -33,6 +33,12 @@ set(AMP_QUANT_CORE_SRCS
 )
 
 if (GGML_CUDA)
+    if (NOT CMAKE_CUDA_ARCHITECTURES AND TARGET ggml-cuda)
+        get_target_property(AMP_QUANT_CUDA_ARCHS ggml-cuda CUDA_ARCHITECTURES)
+        if (AMP_QUANT_CUDA_ARCHS)
+            set(CMAKE_CUDA_ARCHITECTURES "${AMP_QUANT_CUDA_ARCHS}")
+        endif()
+    endif()
     enable_language(CUDA)
     find_package(CUDAToolkit REQUIRED)
     list(APPEND AMP_QUANT_CORE_SRCS
@@ -46,7 +52,7 @@ if (GGML_CUDA)
         ${PROJECT_SOURCE_DIR}/tools/ai4-v3-encode/aitvl_encode.cu
     )
     if (GGML_OPENMP)
-        find_package(OpenMP)
+        find_package(OpenMP COMPONENTS CXX)
         if (OpenMP_CXX_FOUND)
             set_source_files_properties(s4g64_gptq_cuda.cu PROPERTIES
                 COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=${OpenMP_CXX_FLAGS}>"
@@ -67,7 +73,8 @@ target_include_directories(amp-quant-core PUBLIC
 )
 target_link_libraries(amp-quant-core PUBLIC llama-common llama ggml ggml-base Threads::Threads)
 target_compile_features(amp-quant-core PUBLIC cxx_std_17)
-find_package(OpenMP)
+include(${CMAKE_CURRENT_SOURCE_DIR}/amp_tape_deps.cmake)
+find_package(OpenMP COMPONENTS CXX)
 if (OpenMP_CXX_FOUND)
     target_link_libraries(amp-quant-core PUBLIC OpenMP::OpenMP_CXX)
     if (GGML_CUDA AND OpenMP_CXX_FLAGS)
@@ -108,7 +115,11 @@ if (LLAMA_TOOLS_INSTALL)
 endif()
 
 add_executable(llama-amp-quantize llama_amp_quantize_main.cpp)
-target_link_libraries(llama-amp-quantize PRIVATE amp-quant-core)
+target_link_libraries(llama-amp-quantize PRIVATE amp-quant-core enc-lanes)
+target_compile_definitions(llama-amp-quantize PRIVATE
+    AITVL_ENCODER_REVISION_DECLARED
+    AI4_V3_FORMAT_SUPPORTS_SINK_DECLARED
+)
 target_compile_features(llama-amp-quantize PRIVATE cxx_std_17)
 if (LLAMA_TOOLS_INSTALL)
     install(TARGETS llama-amp-quantize RUNTIME)
@@ -258,6 +269,42 @@ if (BUILD_TESTING)
     add_test(NAME test-v0965-cal-polish COMMAND test-v0965-cal-polish)
 endif()
 
+# Integration hook for P4: register test_polish_ulp.cpp automatically once P4 merges
+# (guarded with NOT TARGET so merging a branch that already registered it won't conflict).
+if (NOT TARGET test-polish-ulp AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test_polish_ulp.cpp")
+    add_executable(test-polish-ulp test_polish_ulp.cpp)
+    target_link_libraries(test-polish-ulp PRIVATE amp-quant-core)
+    target_compile_features(test-polish-ulp PRIVATE cxx_std_17)
+    if (BUILD_TESTING)
+        add_test(NAME test-polish-ulp COMMAND test-polish-ulp)
+    endif()
+endif()
+
+if (NOT TARGET test-polish-outer AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test_polish_outer.cpp")
+    add_executable(test-polish-outer test_polish_outer.cpp)
+    target_link_libraries(test-polish-outer PRIVATE amp-quant-core)
+    target_compile_features(test-polish-outer PRIVATE cxx_std_17)
+    if (BUILD_TESTING)
+        add_test(NAME test-polish-outer COMMAND test-polish-outer)
+    endif()
+endif()
+
+if (NOT TARGET test-s12-batched AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test_s12_batched.cpp")
+    add_executable(test-s12-batched test_s12_batched.cpp)
+    target_link_libraries(test-s12-batched PRIVATE amp-quant-core)
+    target_compile_features(test-s12-batched PRIVATE cxx_std_17)
+    if (BUILD_TESTING)
+        add_test(NAME test-s12-batched COMMAND test-s12-batched)
+    endif()
+endif()
+
+# High-confidence tail-flip (p >= 0.90) polish, hit-normalized MoE LR & dual-slice guard unit tests
+add_executable(test-polish-tail test_polish_tail.cpp)
+target_link_libraries(test-polish-tail PRIVATE amp-quant-core)
+target_compile_features(test-polish-tail PRIVATE cxx_std_17)
+if (BUILD_TESTING)
+    add_test(NAME test-polish-tail COMMAND test-polish-tail)
+endif()
 # [HESSDOWN] full per-expert Hessians for the top cold ffn_down_exps experts: ranking tool + CPU tests
 add_executable(llama-hessdown-rank llama_hessdown_rank_main.cpp)
 target_link_libraries(llama-hessdown-rank PRIVATE amp-quant-core)
@@ -280,6 +327,14 @@ if (BUILD_TESTING)
     add_test(NAME test-dkl-alloc COMMAND test-dkl-alloc)
 endif()
 
+# Flip-aware calibration & margin-draw allocator CPU self-tests
+add_executable(test-flip-aware-cal test_flip_aware_cal.cpp)
+target_link_libraries(test-flip-aware-cal PRIVATE amp-quant-core)
+target_compile_features(test-flip-aware-cal PRIVATE cxx_std_17)
+if (BUILD_TESTING)
+    add_test(NAME test-flip-aware-cal COMMAND test-flip-aware-cal)
+endif()
+
 # Multi-GPU encode orchestration: GPU selection, LPT sharding, child argv, process runner (CPU only; re-runs itself as mock workers)
 add_executable(test-amp-multigpu test_amp_multigpu.cpp)
 target_link_libraries(test-amp-multigpu PRIVATE amp-quant-core)
@@ -287,6 +342,14 @@ target_compile_features(test-amp-multigpu PRIVATE cxx_std_17)
 add_dependencies(test-amp-multigpu llama-amp-quantize)
 if (BUILD_TESTING)
     add_test(NAME test-amp-multigpu COMMAND test-amp-multigpu)
+endif()
+
+# Always-active bottleneck protection pins & override unit tests (CPU)
+add_executable(test-mckp-pins test_mckp_pins.cpp)
+target_link_libraries(test-mckp-pins PRIVATE amp-quant-core)
+target_compile_features(test-mckp-pins PRIVATE cxx_std_17)
+if (BUILD_TESTING)
+    add_test(NAME test-mckp-pins COMMAND test-mckp-pins)
 endif()
 
 add_executable(test-hessdown test_hessdown.cpp)

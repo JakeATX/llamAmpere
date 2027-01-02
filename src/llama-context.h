@@ -263,6 +263,8 @@ struct llama_context {
     void set_pos_jump_ok(bool ok);
     void set_embeddings_layer_inp(uint32_t lid, bool enable);
     void set_embeddings_layer_inp_dev(bool value);
+    void set_embeddings_layer_inp_hc_mean(bool value);
+    bool get_embeddings_layer_inp_hc_mean() const;
 
     // whether decode accepts entries whose embd is a row of ctx_other's layer input device buffer
     bool supports_embd_row() const;
@@ -313,6 +315,7 @@ struct llama_context {
     void set_adapter_cvec_rows(bool limited, const llama_cvec_row_range * ranges, size_t n_ranges);
 
     void set_eval_callback(ggml_backend_sched_eval_callback cb_eval, void * user_data);
+    void set_pre_alloc_callback(llama_pre_alloc_callback cb_pre_alloc, void * user_data);
 
     // process a single ubatch with a specific graph type
     // if memory_context is provided, it will be applied first to the context's memory
@@ -964,6 +967,8 @@ private:
     bool                   ev_peer_compute_recorded = false;
     bool                   ev_peer_h_nextn_only = false;
     bool                   sched_sync_pending = true;
+    ggml_backend_sched_t   sched_last_used    = nullptr; // last scheduler (this or compute_peer) to use the shared compute pool
+    void                   clear_sched_last_used(ggml_backend_sched_t old_sched = nullptr);
     // [DEVACCEPT] LLAMA_SPEC_DEV_ACCEPT=1: pinned-host async upload ring for next-round metadata
     llama_spec_async_upload_ring spec_async_upload;
     std::vector<ggml_backend_t>  spec_upload_backends;
@@ -1160,6 +1165,8 @@ private:
     bool test_fail_hit();
     int32_t test_fail_n     = 0;
     bool    test_fail_throw = false;
+    llama_pre_alloc_callback cb_pre_alloc = nullptr;
+    void * cb_pre_alloc_user_data = nullptr;
     // true when sched_release_stream() released compute buffers and stream-reset CUDA graphs (keeps subsequent sched_reserve stream-scoped)
     bool sched_stream_released = false;
     // scoped flag active throughout post-borrow prompt_buffers_resize() so nested helpers stay stream-scoped even after sched_reserve()
