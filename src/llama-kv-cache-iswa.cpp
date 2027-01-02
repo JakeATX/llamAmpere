@@ -87,6 +87,33 @@ llama_batch_allocr::seq_compat_fn llama_kv_cache_iswa::inkkv_mix_compat(const ll
     };
 }
 
+// SJ-KVaRN on the full-attention layers only, the window layers in a plain F16 cache (LLAMA_SJKV_GLIM_GLOBAL_ONLY=1): the
+// layout of the single-pass 4/4 reader. It is chosen by shape: a standard sliding window without relative positions, 4/4 with
+// the scalar body, and every full-attention layer with 128-wide K/V heads stored as head pairs, 16 query heads per KV head
+// (the reader takes packed nodes of 32 query heads per 256-wide KV head). Anything else keeps SJ-KVaRN on both halves.
+static bool llama_sj_global_only_shape(const llama_model & model, const llama_sj_kvarn_config & sj,
+        const llama_kv_cache_iswa::layer_filter_cb & filter) {
+    const llama_hparams & hp = model.hparams;
+    if (!sj.enabled() || !llama_sj_kvarn_pair128_enabled() || hp.mix_enabled || model.arch == LLM_ARCH_DFLASH ||
+            hp.swa_type != LLAMA_SWA_TYPE_STANDARD || hp.n_swa == 0 || hp.n_relative_extent != 0 ||
+            sj.bits_k != 4 || sj.bits_v != 4 || sj.body_type == GGML_TYPE_I16 || sj.body_type == GGML_TYPE_TURBO4_0 ||
+            sj.edge_layers != 0 || !sj.transform.empty()) {
+        return false;
+    }
+    bool any = false;
+    for (uint32_t il = 0; il < hp.n_layer_all; ++il) {
+        if ((filter && !filter(il)) || !hp.has_kv(il) || hp.is_recr(il) || hp.is_swa(il)) {
+            continue;
+        }
+        if (hp.n_embd_head_k(il) != 128 || hp.n_embd_head_v(il) != 128 || hp.n_head_kv(il) % 2 != 0 ||
+                hp.n_head(il) != 16*hp.n_head_kv(il)) {
+            return false;
+        }
+        any = true;
+    }
+    return any;
+}
+
 llama_kv_cache_iswa::llama_kv_cache_iswa(
         const llama_model & model,
                      bool   no_alloc,
@@ -415,8 +442,9 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
     // full-attention half and keep bounded, unsealed SJ staging slots on the SWA half (256- or 512-channel heads; 128-channel
     // heads as head pairs, see llama_kv_cache).
     static const bool glim_global_only = getenv("LLAMA_SJKV_GLIM_GLOBAL_ONLY") != nullptr && atoi(getenv("LLAMA_SJKV_GLIM_GLOBAL_ONLY")) != 0;
+    const bool global_only = glim_global_only && !has_swa_mid && !base_ring && llama_sj_global_only_shape(model, sj_kvarn, filter);
     const bool sj_both = sj_kvarn.enabled() && model.graph_family() != LLM_ARCH_INKLING2 && model.graph_family() != LLM_ARCH_INKLING2_LOOP &&
-            model.arch != LLM_ARCH_DFLASH && !(glim_global_only && model.graph_family() == LLM_ARCH_MUSE_GLIMMER);
+            model.arch != LLM_ARCH_DFLASH && !global_only;
     if (sj_both && (has_swa_mid || base_ring)) {
         throw std::runtime_error("SJ-KVaRN on both iSWA halves: no mid sliding tier or windowed full-attention cache");
     }
@@ -428,7 +456,7 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
                 pack = true;
             }
         }
-        if (glim_global_only && model.graph_family() == LLM_ARCH_MUSE_GLIMMER) {
+        if (global_only) {
             pack = false; // let llama_kv_cache pack 128->256 head pairs on kv_base while kv_swa stays plain F16
         }
         if (sj_kvarn.bits_k != 4 || sj_kvarn.bits_v != 4 || sj_kvarn.body_type == GGML_TYPE_I16 ||
