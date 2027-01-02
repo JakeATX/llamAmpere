@@ -16,6 +16,8 @@
 // SMEM: SM 8.6 gives 100 KB to shared memory. The down kernel takes 48 tokens per CTA (not 64), which keeps its two-stage
 // pipeline at 45,696 bytes and 2 CTAs/SM; 64 tokens would need 54,400 bytes and fall to 1 CTA/SM.
 
+#include <atomic>
+#include <cstdint>
 #include "hc-prefill-q15.cuh"
 #include "ggml-impl.h"
 
@@ -650,6 +652,22 @@ static __global__ void __launch_bounds__(NTHREADS, 2) k_hc_pf_up_pre_q15(
 
 // ---- launches ----
 
+// Two blocks of these kernels need more than the default 64 KB of shared memory an SM has; without the hint only one would run
+static void prefer_smem(std::atomic<uint32_t> & done, const void * fn) {
+    int device = -1;
+    if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= 32) {
+        (void) cudaGetLastError();
+        return;
+    }
+    const uint32_t bit = 1u << device;
+    if ((done.load(std::memory_order_relaxed) & bit) == 0) {
+        if (cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, (int) cudaSharedmemCarveoutMaxShared) != cudaSuccess) {
+            (void) cudaGetLastError();
+        }
+        done.fetch_or(bit, std::memory_order_relaxed);
+    }
+}
+
 void launch_post_norm_q15(
         const float * hx, const float * residual, const float * post, float * h_out, const float * gamma,
         char * xn, float * row_scale, int n_embd, int T,
@@ -672,6 +690,10 @@ static void launch_down_impl(
         int T, int R, int ksteps, size_t row_bytes, int64_t stride_sc, float lo_scale, cudaStream_t stream) {
     constexpr int smem_b = 2 * down15_stage_bytes<HAS_INJ, X15>();
     CUDA_SET_SHARED_MEMORY_LIMIT((k_hc_pf_down_q15<HAS_INJ, X15, LO15>), smem_b);
+    if constexpr (X15) {
+        static std::atomic<uint32_t> carveout{0};
+        prefer_smem(carveout, reinterpret_cast<const void *>(k_hc_pf_down_q15<HAS_INJ, X15, LO15>));
+    }
     const float * xn_d = X15  ? q15_scales(xn, T, ksteps)    : nullptr;
     float       * lo_d = LO15 ? q15_scales(lo, T, R / QK_SB) : nullptr;
     const dim3 grid((unsigned) ((R / BM_DOWN) * ((T + BN_DOWN15 - 1) / BN_DOWN15)), 1, 1);
@@ -708,6 +730,8 @@ void launch_up_q15(
         const float * gamma, float * mixed, int n_embd, int T, int ksteps, size_t row_bytes,
         int64_t sx1, int64_t sx2, int64_t sg1, int64_t sd1, float pre_scale, cudaStream_t stream) {
     CUDA_SET_SHARED_MEMORY_LIMIT(k_hc_pf_up_pre_q15, UP_Q15_SMEM_BYTES);
+    static std::atomic<uint32_t> carveout{0};
+    prefer_smem(carveout, reinterpret_cast<const void *>(k_hc_pf_up_pre_q15));
     const dim3 grid((unsigned) ((n_embd / E_TILE) * ((T + BN_UP - 1) / BN_UP)), 1, 1);
     k_hc_pf_up_pre_q15<<<grid, NTHREADS, UP_Q15_SMEM_BYTES, stream>>>(
         w, lo, q15_scales(lo, T, ksteps), x_in, row_scale, gamma, mixed, n_embd, T, ksteps, row_bytes,

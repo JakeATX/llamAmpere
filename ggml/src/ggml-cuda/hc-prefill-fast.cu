@@ -972,8 +972,15 @@ int ggml_cuda_hc_prefill_fine_scratch(const ggml_tensor * hc_pre, size_t (&bytes
             (up->src[0]->type != GGML_TYPE_Q8_0 && up->src[0]->type != GGML_TYPE_Q6_K)) {
         return 0;
     }
+    // the sizes the fusion takes, and a mode that changes something for this up weight
+    const int64_t n_embd = xn->ne[0];
+    const int64_t R      = up->src[0]->ne[0];
+    if (xn->ne[2] > 65535 || n_embd < 256 || n_embd > 4096 || n_embd % 128 != 0 || R < 128 || R > 512 || R % 128 != 0 ||
+            (up->src[0]->type == GGML_TYPE_Q6_K && R % 256 != 0) || (!hcpf::fine_down() && !hcpf::fine_up(up->src[0]))) {
+        return 0;
+    }
     const ggml_tensor * silu = up->src[1];
-    const ggml_tensor * sc   = silu->op == GGML_OP_UNARY ? skip_views(silu->src[0]) : nullptr;
+    const ggml_tensor * sc   = silu->op == GGML_OP_UNARY && ggml_get_unary_op(silu) == GGML_UNARY_OP_SILU ? skip_views(silu->src[0]) : nullptr;
     const ggml_tensor * down = sc != nullptr && sc->op == GGML_OP_SCALE ? sc->src[0] : nullptr;
     if (down == nullptr || down->op != GGML_OP_MUL_MAT || down->src[0]->type != GGML_TYPE_Q8_0) {
         return 0;

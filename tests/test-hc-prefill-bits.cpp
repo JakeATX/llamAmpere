@@ -247,6 +247,7 @@ static bool run_shape(ggml_backend_t backend, fusion_count_t count, int bits, co
     }
     std::vector<float> v((size_t) ggml_nelements(gamma));
     for (float & g : v) { g = 1.0f + 0.5f * uni(rng); }
+    std::fill(v.begin() + 64, v.begin() + 96, 0.0f); // one block of 32 activations is zero
     d.gamma = set_f32(gamma, v);
     v.resize((size_t) ggml_nelements(wd));
     for (size_t i = 0; i < v.size(); ++i) {
@@ -283,7 +284,7 @@ static bool run_shape(ggml_backend_t backend, fusion_count_t count, int bits, co
         const error w8   = rel_rms(o_e8, o_ref, n);
         const error want = rel_rms(o_em, o_ref, n);
         // float32 arithmetic adds its own error, visible only next to 15 bits
-        const bool match = got.all <= 2.0 * want.all + 2e-6 && got.all >= 0.5 * want.all && std::isfinite(got.worst);
+        const bool match = got.all <= 2.0 * want.all + 2e-6 && got.all >= 0.5 * want.all && got.worst <= 2.5 * want.worst + 5e-6;
         const bool near  = !is_fine || (20.0 * got.all <= w8.all && 20.0 * got.worst <= w8.worst);
         printf("  %-5s relative RMS error %.8f (worst token %.8f), expected %.8f, 8 bits %.8f: %.1f times nearer%s%s\n",
                 tag, got.all, got.worst, want.all, w8.all, w8.all / got.all,
@@ -332,6 +333,7 @@ int main() {
     shapes.push_back({ 2048, 256,  48, true,  false, false });
     shapes.push_back({ 2048, 256,  49, false, true,  false });
     shapes.push_back({ 1024, 128, 155, false, false, true  });
+    shapes.push_back({  384, 128,  70, true,  true,  false }); // fewer blocks than warps
     shapes.push_back({ 2560, 384,  97, true,  true,  false });
     shapes.push_back({ 4096, 512,  33, true,  false, true  });
 
