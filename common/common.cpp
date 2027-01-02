@@ -1631,7 +1631,7 @@ static void common_gguf_floor_shape(const gguf_context * ctx, const std::string 
     std::set<int>           recurrent;
     for (int64_t i = 0; i < gguf_get_n_tensors(ctx); ++i) {
         const std::string name = gguf_get_tensor_name(ctx, i);
-        if (name.find("_exps.") != std::string::npos) {
+        if (name.find("_exps.") != std::string::npos || name.find("_exps_") != std::string::npos) { // also hot, cold and bucket tensors
             info.has_expert_tensors = true;
             continue;
         }
